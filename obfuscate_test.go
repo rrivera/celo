@@ -2,12 +2,14 @@ package celo
 
 import (
 	"bytes"
+	"crypto/aes"
 	"crypto/rand"
 	"crypto/sha256"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -53,9 +55,22 @@ func TestComputeSparseRanges(t *testing.T) {
 		}
 	}
 
-	// Hostile zero stride config (Review Focus #1).
+	// Hostile zero and tiny stride configs must be rejected.
 	if _, err := ComputeSparseRanges(size35M, SparseConfig{HeadSize: 1024, TailSize: 1024, StrideInterval: 0, StrideBlockSize: 4096}); !errors.Is(err, ErrCorruptFooter) {
 		t.Fatalf("zero stride interval: got %v, want ErrCorruptFooter", err)
+	}
+	if _, err := ComputeSparseRanges(size35M, SparseConfig{HeadSize: 1, TailSize: 0, StrideInterval: 1, StrideBlockSize: 1}); !errors.Is(err, ErrCorruptFooter) {
+		t.Fatalf("stride interval=1: got %v, want ErrCorruptFooter", err)
+	}
+
+	// Excessive total range count (e.g. multi-TiB file with 64 KiB stride) must fail fast without OOM.
+	if _, err := ComputeSparseRanges(10<<40, SparseConfig{
+		HeadSize:        64 << 10,
+		TailSize:        64 << 10,
+		StrideInterval:  MinStrideInterval,
+		StrideBlockSize: MinStrideBlockSize,
+	}); !errors.Is(err, ErrCorruptFooter) {
+		t.Fatalf("excessive range count: got %v, want ErrCorruptFooter", err)
 	}
 }
 
@@ -169,7 +184,9 @@ func TestObfuscateUnobfuscateRoundTrips(t *testing.T) {
 		if bytes.Equal(buf, tailMarker) {
 			t.Fatalf("tail range was not obfuscated")
 		}
-		_ = of.Close()
+		if err := of.Close(); err != nil {
+			t.Fatal(err)
+		}
 
 		restoredPath, err := UnobfuscateFile(t.Context(), obfPath, Keyless(), ObfuscateOptions{})
 		if err != nil {
@@ -179,9 +196,9 @@ func TestObfuscateUnobfuscateRoundTrips(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer rf.Close()
 		rfi, _ := rf.Stat()
 		if rfi.Size() != size20M {
+			_ = rf.Close()
 			t.Fatalf("restored size = %d, want %d", rfi.Size(), size20M)
 		}
 		for _, chk := range []struct {
@@ -195,8 +212,12 @@ func TestObfuscateUnobfuscateRoundTrips(t *testing.T) {
 		} {
 			_, _ = rf.ReadAt(buf, chk.off)
 			if !bytes.Equal(buf, chk.want) {
+				_ = rf.Close()
 				t.Fatalf("offset %d mismatch after restore", chk.off)
 			}
+		}
+		if err := rf.Close(); err != nil {
+			t.Fatal(err)
 		}
 	})
 }
@@ -226,12 +247,24 @@ func TestObfuscateSafetyInvariants(t *testing.T) {
 		t.Fatalf("file was mutated despite wrong phrase!")
 	}
 
-	// 2. Double-obfuscation guard.
+	// 2. Ciphertext range bit-flip is detected BEFORE mutating any byte.
+	tamperedPath := filepath.Join(dir, "tampered.bin.celob")
+	tampered := bytes.Clone(obfBytesBefore)
+	tampered[12] ^= 0x80
+	_ = os.WriteFile(tamperedPath, tampered, 0o644)
+	if _, err := UnobfuscateFile(t.Context(), tamperedPath, phraseCred, ObfuscateOptions{}); !errors.Is(err, ErrAuthFailed) {
+		t.Fatalf("tampered ciphertext: got %v, want ErrAuthFailed", err)
+	}
+	if afterTamper, _ := os.ReadFile(tamperedPath); !bytes.Equal(afterTamper, tampered) {
+		t.Fatalf("tampered file was mutated despite failed range authentication!")
+	}
+
+	// 3. Double-obfuscation guard.
 	if _, err := ObfuscateFile(t.Context(), obfPath, Keyless(), ObfuscateOptions{}); !errors.Is(err, ErrAlreadyObfuscated) {
 		t.Fatalf("double obfuscate: got %v, want ErrAlreadyObfuscated", err)
 	}
 
-	// 3. Obfuscating an already-encrypted file fails with ErrAlreadyEncrypted.
+	// 4. Obfuscating an already-encrypted file fails with ErrAlreadyEncrypted.
 	plain2 := filepath.Join(dir, "enc_src.txt")
 	_ = os.WriteFile(plain2, []byte("secret"), 0o644)
 	encPath, err := EncryptFile(t.Context(), plain2, keyCred, FileOptions{})
@@ -242,7 +275,7 @@ func TestObfuscateSafetyInvariants(t *testing.T) {
 		t.Fatalf("obfuscate encrypted: got %v, want ErrAlreadyEncrypted", err)
 	}
 
-	// 4. Review Focus #3: destination exists with Overwrite=false MUST fail BEFORE mutating source!
+	// 5. Destination exists with Overwrite=false MUST fail BEFORE mutating source!
 	colSrc := filepath.Join(dir, "video.mp4")
 	colData := []byte("ORIGINAL-VIDEO-BYTES-1234567890")
 	_ = os.WriteFile(colSrc, colData, 0o644)
@@ -265,5 +298,75 @@ func TestObfuscateSafetyInvariants(t *testing.T) {
 	obfAfterCollision, _ := os.ReadFile(obfPath)
 	if !bytes.Equal(obfAfterCollision, obfBytesBefore) {
 		t.Fatalf(".celob file was mutated before unobfuscate collision check!")
+	}
+
+	// 6. UnobfuscateFile rejects files missing .celob suffix unless explicit -ext "".
+	noExtObf := filepath.Join(dir, "renamed_blob")
+	_ = os.WriteFile(noExtObf, obfBytesBefore, 0o644)
+	if _, err := UnobfuscateFile(t.Context(), noExtObf, phraseCred, ObfuscateOptions{Overwrite: true}); !errors.Is(err, ErrMissingExtension) {
+		t.Fatalf("missing ext unobfuscate: got %v, want ErrMissingExtension", err)
+	}
+
+	// 7. Symlinks must be rejected with ErrIrregularFile without touching the target.
+	if runtime.GOOS != "windows" {
+		linkPath := filepath.Join(dir, "link.mp4")
+		if err := os.Symlink(colSrc, linkPath); err == nil {
+			if _, err := ObfuscateFile(t.Context(), linkPath, Keyless(), ObfuscateOptions{}); !errors.Is(err, ErrIrregularFile) {
+				t.Fatalf("symlink ObfuscateFile: got %v, want ErrIrregularFile", err)
+			}
+			if got, _ := os.ReadFile(colSrc); !bytes.Equal(got, colData) {
+				t.Fatalf("symlink target was mutated by ObfuscateFile")
+			}
+		}
+	}
+}
+
+func TestTransformRangesInPlaceRollbackOnIOError(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "rollback.bin")
+	orig := make([]byte, 200<<10)
+	_, _ = rand.Read(orig)
+	if err := os.WriteFile(p, orig, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	f, err := os.OpenFile(p, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = f.Close() }()
+
+	ctrKey := bytes.Repeat([]byte{0x42}, KeySize)
+	baseNonce := [16]byte{1, 2, 3, 4}
+	// Second range intentionally starts past EOF so ReadAt fails after range 0 is written.
+	ranges := []ByteRange{
+		{Offset: 0, Length: 128 << 10},
+		{Offset: int64(len(orig)) + 4096, Length: 4096},
+	}
+	if _, err := transformRangesInPlace(f, ctrKey, baseNonce, ranges, nil); err == nil {
+		t.Fatal("expected error reading past EOF")
+	}
+
+	got, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, orig) {
+		t.Fatal("file bytes were not rolled back after mid-flight ReadAt failure")
+	}
+
+	// Verify partial-range rollback matches exact CTR keystream from range start.
+	block, err := aes.NewCipher(ctrKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	partial := []ByteRange{{Offset: 0, Length: 96 << 10}}
+	if _, err := transformRangesInPlace(f, ctrKey, baseNonce, partial, nil); err != nil {
+		t.Fatal(err)
+	}
+	rollbackRanges(f, block, baseNonce, partial)
+	gotAfter, _ := os.ReadFile(p)
+	if !bytes.Equal(gotAfter, orig) {
+		t.Fatal("partial rollback did not restore exact original bytes")
 	}
 }

@@ -1,6 +1,7 @@
 package celo
 
 import (
+	"bufio"
 	"cmp"
 	"context"
 	"crypto/aes"
@@ -16,6 +17,8 @@ import (
 
 	"github.com/rrivera/celo/internal/fileio"
 )
+
+const fileIOBufferSize = 256 << 10
 
 // ProgressFunc receives cumulative processed bytes and total expected bytes
 // (0 if unknown).
@@ -88,6 +91,19 @@ func readAtMostFull(r io.Reader, buf []byte) (int, bool, error) {
 	return n, false, err
 }
 
+// writeAll writes all of p to w, returning io.ErrShortWrite if a custom writer
+// accepts fewer bytes than requested without returning an error.
+func writeAll(w io.Writer, p []byte) error {
+	n, err := w.Write(p)
+	if err != nil {
+		return err
+	}
+	if n != len(p) {
+		return io.ErrShortWrite
+	}
+	return nil
+}
+
 // EncryptStream encrypts src to dst using the CELO v2 chunked AES-256-GCM format.
 func EncryptStream(ctx context.Context, dst io.Writer, src io.Reader, cred Credential, opts StreamOptions) error {
 	if err := ctx.Err(); err != nil {
@@ -95,6 +111,10 @@ func EncryptStream(ctx context.Context, dst io.Writer, src io.Reader, cred Crede
 	}
 
 	chunkSize := cmp.Or(opts.ChunkSize, DefaultChunkSize)
+	if chunkSize < MinChunkSize || chunkSize > MaxChunkSize {
+		return fmt.Errorf("%w: chunk size %d out of range [%d,%d]", ErrInvalidOptions, chunkSize, MinChunkSize, MaxChunkSize)
+	}
+
 	hdr := EncryptHeader{
 		Version:   FormatVersion,
 		KeyMode:   cred.Mode(),
@@ -105,6 +125,8 @@ func EncryptStream(ctx context.Context, dst io.Writer, src io.Reader, cred Crede
 		hdr.KDF = opts.KDF
 		if hdr.KDF == (KDFParams{}) {
 			hdr.KDF = DefaultKDFParams()
+		} else if err := hdr.KDF.Validate(); err != nil {
+			return err
 		}
 	}
 	if _, err := io.ReadFull(rand.Reader, hdr.Salt[:]); err != nil {
@@ -114,18 +136,23 @@ func EncryptStream(ctx context.Context, dst io.Writer, src io.Reader, cred Crede
 		return fmt.Errorf("celo: generate nonce prefix: %w", err)
 	}
 
-	rawHdr, err := hdr.MarshalBinary()
+	encKey, macKey, err := DeriveEncryptKeys(cred, hdr.Salt[:], hdr.KDF)
+	if err != nil {
+		return err
+	}
+	defer clear(encKey)
+	defer clear(macKey)
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	rawHdr, err := hdr.Seal(macKey)
 	if err != nil {
 		return err
 	}
 
-	key, err := DeriveEncryptKey(cred, hdr.Salt[:], hdr.KDF)
-	if err != nil {
-		return err
-	}
-	defer clear(key)
-
-	block, err := aes.NewCipher(key)
+	block, err := aes.NewCipher(encKey)
 	if err != nil {
 		return fmt.Errorf("celo: create aes cipher: %w", err)
 	}
@@ -134,7 +161,7 @@ func EncryptStream(ctx context.Context, dst io.Writer, src io.Reader, cred Crede
 		return fmt.Errorf("celo: create gcm: %w", err)
 	}
 
-	if _, err := dst.Write(rawHdr[:]); err != nil {
+	if err := writeAll(dst, rawHdr[:]); err != nil {
 		return err
 	}
 
@@ -179,7 +206,7 @@ func EncryptStream(ctx context.Context, dst io.Writer, src io.Reader, cred Crede
 		aad := makeChunkAAD(hdrHash, chunkIndex, isFinal)
 		sealed := aead.Seal(ctBuf[:0], nonce[:], chunkPlain, aad[:])
 
-		if _, err := dst.Write(sealed); err != nil {
+		if err := writeAll(dst, sealed); err != nil {
 			return err
 		}
 
@@ -202,13 +229,24 @@ func EncryptStream(ctx context.Context, dst io.Writer, src io.Reader, cred Crede
 }
 
 // DecryptStream decrypts a CELO v2 chunked AES-256-GCM stream from src to dst.
+//
+// Each chunk is verified by GCM before being written to dst, but stream
+// truncation is only detected when the final chunk is authenticated. Callers
+// streaming directly to a side-effecting sink must not act irreversibly on data
+// written to dst until DecryptStream returns nil. (DecryptFile avoids this by
+// staging output in a temporary file via atomic rename.)
 func DecryptStream(ctx context.Context, dst io.Writer, src io.Reader, cred Credential, opts StreamOptions) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 
 	var rawHdr [EncryptHeaderSize]byte
-	if _, err := io.ReadFull(src, rawHdr[:]); err != nil {
+	n, err := io.ReadFull(src, rawHdr[:])
+	if err != nil {
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			_, parseErr := UnmarshalEncryptHeader(rawHdr[:n])
+			return parseErr
+		}
 		return fmt.Errorf("%w: %v", ErrCorruptHeader, err)
 	}
 	hdr, err := UnmarshalEncryptHeader(rawHdr[:])
@@ -219,13 +257,25 @@ func DecryptStream(ctx context.Context, dst io.Writer, src io.Reader, cred Crede
 		return fmt.Errorf("%w: file requires %s, got %s", ErrKeyModeMismatch, hdr.KeyMode, cred.Mode())
 	}
 
-	key, err := DeriveEncryptKey(cred, hdr.Salt[:], hdr.KDF)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	encKey, macKey, err := DeriveEncryptKeys(cred, hdr.Salt[:], hdr.KDF)
 	if err != nil {
 		return err
 	}
-	defer clear(key)
+	defer clear(encKey)
+	defer clear(macKey)
 
-	block, err := aes.NewCipher(key)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Verify key commitment before allocating chunk buffers or reading payload.
+	if err := hdr.VerifyMAC(macKey); err != nil {
+		return err
+	}
+
+	block, err := aes.NewCipher(encKey)
 	if err != nil {
 		return fmt.Errorf("celo: create aes cipher: %w", err)
 	}
@@ -245,7 +295,7 @@ func DecryptStream(ctx context.Context, dst io.Writer, src io.Reader, cred Crede
 	var (
 		chunkIndex uint32
 		carry      int
-		processed  int64
+		processed  int64 = EncryptHeaderSize
 	)
 
 	for {
@@ -288,7 +338,7 @@ func DecryptStream(ctx context.Context, dst io.Writer, src io.Reader, cred Crede
 		}
 
 		if len(opened) > 0 {
-			if _, err := dst.Write(opened); err != nil {
+			if err := writeAll(dst, opened); err != nil {
 				return err
 			}
 		}
@@ -311,7 +361,6 @@ func DecryptStream(ctx context.Context, dst io.Writer, src io.Reader, cred Crede
 	}
 }
 
-// resolveEncryptExt returns the effective encrypted file extension from opts.
 func resolveEncryptExt(opts FileOptions) string {
 	if opts.HasCustomExt {
 		return opts.Extension
@@ -331,6 +380,12 @@ func mapFileIOErr(op, path string, err error) error {
 	if errors.Is(err, fileio.ErrIsDir) {
 		return &FileError{Op: op, Path: path, Err: ErrIsDirectory}
 	}
+	if errors.Is(err, fileio.ErrIrregular) {
+		return &FileError{Op: op, Path: path, Err: ErrIrregularFile}
+	}
+	if errors.Is(err, fileio.ErrInvalidExt) {
+		return &FileError{Op: op, Path: path, Err: ErrInvalidOptions}
+	}
 	if _, ok := errors.AsType[*FileError](err); ok {
 		return err
 	}
@@ -339,6 +394,16 @@ func mapFileIOErr(op, path string, err error) error {
 
 // EncryptFile streams srcPath into an encrypted CELO v2 file atomically.
 func EncryptFile(ctx context.Context, srcPath string, cred Credential, opts FileOptions) (string, error) {
+	fi, err := fileio.LstatRegular(srcPath)
+	if err != nil {
+		return "", mapFileIOErr("stat", srcPath, err)
+	}
+
+	ext := resolveEncryptExt(opts)
+	if err := fileio.ValidateExtension(ext); err != nil {
+		return "", mapFileIOErr("encrypt", srcPath, err)
+	}
+
 	kind, err := DetectFileKind(srcPath)
 	if err != nil {
 		return "", err
@@ -350,15 +415,6 @@ func EncryptFile(ctx context.Context, srcPath string, cred Credential, opts File
 		return "", &FileError{Op: "encrypt", Path: srcPath, Err: ErrAlreadyObfuscated}
 	}
 
-	fi, err := os.Stat(srcPath)
-	if err != nil {
-		return "", &FileError{Op: "stat", Path: srcPath, Err: err}
-	}
-	if fi.IsDir() {
-		return "", &FileError{Op: "encrypt", Path: srcPath, Err: ErrIsDirectory}
-	}
-
-	ext := resolveEncryptExt(opts)
 	dstPath := fileio.OutputPathForAddExt(srcPath, ext)
 
 	err = fileio.AtomicWrite(ctx, dstPath, fi.Mode().Perm(), opts.Overwrite, func(w io.Writer) error {
@@ -366,16 +422,22 @@ func EncryptFile(ctx context.Context, srcPath string, cred Credential, opts File
 		if err != nil {
 			return err
 		}
-		encErr := EncryptStream(ctx, w, srcFile, cred, StreamOptions{
+		br := bufio.NewReaderSize(srcFile, fileIOBufferSize)
+		bw := bufio.NewWriterSize(w, fileIOBufferSize)
+		encErr := EncryptStream(ctx, bw, br, cred, StreamOptions{
 			ChunkSize:  opts.ChunkSize,
 			KDF:        opts.KDF,
 			TotalBytes: fi.Size(),
 			OnProgress: opts.OnProgress,
 		})
+		var flushErr error
+		if encErr == nil {
+			flushErr = bw.Flush()
+		}
 		// Explicitly close srcFile before AtomicWrite renames temp -> dstPath
 		// (Windows safety).
 		closeErr := srcFile.Close()
-		return errors.Join(encErr, closeErr)
+		return errors.Join(encErr, flushErr, closeErr)
 	})
 	if err != nil {
 		return "", mapFileIOErr("encrypt", dstPath, err)
@@ -391,29 +453,38 @@ func EncryptFile(ctx context.Context, srcPath string, cred Credential, opts File
 
 // DecryptFile streams srcPath into a decrypted output file atomically.
 func DecryptFile(ctx context.Context, srcPath string, cred Credential, opts FileOptions) (string, error) {
-	fi, err := os.Stat(srcPath)
+	fi, err := fileio.LstatRegular(srcPath)
 	if err != nil {
-		return "", &FileError{Op: "stat", Path: srcPath, Err: err}
-	}
-	if fi.IsDir() {
-		return "", &FileError{Op: "decrypt", Path: srcPath, Err: ErrIsDirectory}
+		return "", mapFileIOErr("stat", srcPath, err)
 	}
 
 	ext := resolveEncryptExt(opts)
+	if err := fileio.ValidateExtension(ext); err != nil {
+		return "", mapFileIOErr("decrypt", srcPath, err)
+	}
+
 	dstPath := fileio.OutputPathForStripExt(srcPath, ext)
-	totalCipherBytes := max(fi.Size()-EncryptHeaderSize, 0)
+	if (!opts.HasCustomExt || ext != "") && dstPath == srcPath {
+		return "", &FileError{Op: "decrypt", Path: srcPath, Err: ErrMissingExtension}
+	}
 
 	err = fileio.AtomicWrite(ctx, dstPath, fi.Mode().Perm(), opts.Overwrite, func(w io.Writer) error {
 		srcFile, err := os.Open(srcPath)
 		if err != nil {
 			return err
 		}
-		decErr := DecryptStream(ctx, w, srcFile, cred, StreamOptions{
-			TotalBytes: totalCipherBytes,
+		br := bufio.NewReaderSize(srcFile, fileIOBufferSize)
+		bw := bufio.NewWriterSize(w, fileIOBufferSize)
+		decErr := DecryptStream(ctx, bw, br, cred, StreamOptions{
+			TotalBytes: fi.Size(),
 			OnProgress: opts.OnProgress,
 		})
+		var flushErr error
+		if decErr == nil {
+			flushErr = bw.Flush()
+		}
 		closeErr := srcFile.Close()
-		return errors.Join(decErr, closeErr)
+		return errors.Join(decErr, flushErr, closeErr)
 	})
 	if err != nil {
 		return "", mapFileIOErr("decrypt", dstPath, err)

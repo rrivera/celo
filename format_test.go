@@ -2,14 +2,17 @@ package celo
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
 )
 
 func TestEncryptHeaderRoundTripAndBounds(t *testing.T) {
+	macKey := bytes.Repeat([]byte{0x7a}, KeySize)
 	hdr := EncryptHeader{
 		Version:     FormatVersion,
 		KeyMode:     KeyModePhrase,
@@ -20,9 +23,9 @@ func TestEncryptHeaderRoundTripAndBounds(t *testing.T) {
 		NoncePrefix: [8]byte{9, 8, 7, 6, 5, 4, 3, 2},
 	}
 
-	raw, err := hdr.MarshalBinary()
+	raw, err := hdr.Seal(macKey)
 	if err != nil {
-		t.Fatalf("MarshalBinary: %v", err)
+		t.Fatalf("Seal: %v", err)
 	}
 	if len(raw) != EncryptHeaderSize {
 		t.Fatalf("len = %d, want %d", len(raw), EncryptHeaderSize)
@@ -44,13 +47,29 @@ func TestEncryptHeaderRoundTripAndBounds(t *testing.T) {
 	if parsed != hdr {
 		t.Fatalf("round-trip mismatch:\ngot  %+v\nwant %+v", parsed, hdr)
 	}
+	if err := parsed.VerifyMAC(macKey); err != nil {
+		t.Fatalf("VerifyMAC valid: %v", err)
+	}
+	if err := parsed.VerifyMAC(bytes.Repeat([]byte{0x11}, KeySize)); !errors.Is(err, ErrAuthFailed) {
+		t.Fatalf("VerifyMAC wrong key: got %v, want ErrAuthFailed", err)
+	}
 
-	// Hostile / invalid header cases (Review Focus #1).
+	// Hostile / invalid header cases.
 	t.Run("bad magic", func(t *testing.T) {
 		b := raw
 		b[2] = 'X'
 		if _, err := UnmarshalEncryptHeader(b[:]); !errors.Is(err, ErrInvalidMagic) {
 			t.Fatalf("got %v, want ErrInvalidMagic", err)
+		}
+	})
+	t.Run("short non-CELO buffer", func(t *testing.T) {
+		if _, err := UnmarshalEncryptHeader([]byte("plain text file")); !errors.Is(err, ErrInvalidMagic) {
+			t.Fatalf("got %v, want ErrInvalidMagic", err)
+		}
+	})
+	t.Run("truncated CELO header", func(t *testing.T) {
+		if _, err := UnmarshalEncryptHeader(raw[:40]); !errors.Is(err, ErrCorruptHeader) {
+			t.Fatalf("got %v, want ErrCorruptHeader", err)
 		}
 	})
 	t.Run("unsupported version", func(t *testing.T) {
@@ -70,6 +89,13 @@ func TestEncryptHeaderRoundTripAndBounds(t *testing.T) {
 	t.Run("hostile KDFThreads=0", func(t *testing.T) {
 		b := raw
 		b[24] = 0
+		if _, err := UnmarshalEncryptHeader(b[:]); !errors.Is(err, ErrCorruptHeader) {
+			t.Fatalf("got %v, want ErrCorruptHeader", err)
+		}
+	})
+	t.Run("hostile KDFThreads=255", func(t *testing.T) {
+		b := raw
+		b[24] = 255
 		if _, err := UnmarshalEncryptHeader(b[:]); !errors.Is(err, ErrCorruptHeader) {
 			t.Fatalf("got %v, want ErrCorruptHeader", err)
 		}
@@ -99,6 +125,7 @@ func TestEncryptHeaderRoundTripAndBounds(t *testing.T) {
 
 func TestObfuscateFooterSealVerifyAndBounds(t *testing.T) {
 	macKey := bytes.Repeat([]byte{0xab}, KeySize)
+	cipherHash := sha256.Sum256([]byte("ciphertext-ranges"))
 	ftr := ObfuscateFooter{
 		Version:      FormatVersion,
 		KeyMode:      KeyModeKeyless,
@@ -110,7 +137,7 @@ func TestObfuscateFooterSealVerifyAndBounds(t *testing.T) {
 		EmbeddedKey:  [32]byte{9, 9, 9},
 	}
 
-	raw, err := ftr.Seal(macKey)
+	raw, err := ftr.Seal(macKey, cipherHash)
 	if err != nil {
 		t.Fatalf("Seal: %v", err)
 	}
@@ -125,15 +152,19 @@ func TestObfuscateFooterSealVerifyAndBounds(t *testing.T) {
 	if err != nil {
 		t.Fatalf("UnmarshalObfuscateFooter: %v", err)
 	}
-	if err := parsed.VerifyMAC(macKey); err != nil {
+	if err := parsed.VerifyMAC(macKey, cipherHash); err != nil {
 		t.Fatalf("VerifyMAC valid: %v", err)
 	}
 	wrongKey := bytes.Repeat([]byte{0xcd}, KeySize)
-	if err := parsed.VerifyMAC(wrongKey); !errors.Is(err, ErrAuthFailed) {
+	if err := parsed.VerifyMAC(wrongKey, cipherHash); !errors.Is(err, ErrAuthFailed) {
 		t.Fatalf("VerifyMAC wrong key: got %v, want ErrAuthFailed", err)
 	}
+	wrongHash := sha256.Sum256([]byte("tampered-ranges"))
+	if err := parsed.VerifyMAC(macKey, wrongHash); !errors.Is(err, ErrAuthFailed) {
+		t.Fatalf("VerifyMAC tampered cipherHash: got %v, want ErrAuthFailed", err)
+	}
 
-	// Hostile footer bounds (Review Focus #1).
+	// Hostile footer bounds.
 	t.Run("zero stride interval", func(t *testing.T) {
 		b := raw
 		binary.LittleEndian.PutUint32(b[20:24], 0)
@@ -141,9 +172,24 @@ func TestObfuscateFooterSealVerifyAndBounds(t *testing.T) {
 			t.Fatalf("got %v, want ErrCorruptFooter", err)
 		}
 	})
+	t.Run("hostile stride interval=1", func(t *testing.T) {
+		b := raw
+		binary.LittleEndian.PutUint32(b[20:24], 1)
+		binary.LittleEndian.PutUint32(b[24:28], 1)
+		if _, err := UnmarshalObfuscateFooter(b[:]); !errors.Is(err, ErrCorruptFooter) {
+			t.Fatalf("got %v, want ErrCorruptFooter", err)
+		}
+	})
 	t.Run("zero stride block size", func(t *testing.T) {
 		b := raw
 		binary.LittleEndian.PutUint32(b[24:28], 0)
+		if _, err := UnmarshalObfuscateFooter(b[:]); !errors.Is(err, ErrCorruptFooter) {
+			t.Fatalf("got %v, want ErrCorruptFooter", err)
+		}
+	})
+	t.Run("original size overflow", func(t *testing.T) {
+		b := raw
+		binary.LittleEndian.PutUint64(b[4:12], math.MaxUint64)
 		if _, err := UnmarshalObfuscateFooter(b[:]); !errors.Is(err, ErrCorruptFooter) {
 			t.Fatalf("got %v, want ErrCorruptFooter", err)
 		}
@@ -163,6 +209,11 @@ func TestObfuscateFooterSealVerifyAndBounds(t *testing.T) {
 func TestPeekAndDetectFileKind(t *testing.T) {
 	dir := t.TempDir()
 
+	// PeekEncryptHeader on a directory must report ErrIsDirectory.
+	if _, err := PeekEncryptHeader(dir); !errors.Is(err, ErrIsDirectory) {
+		t.Fatalf("PeekEncryptHeader(dir): got %v, want ErrIsDirectory", err)
+	}
+
 	plainPath := filepath.Join(dir, "plain.txt")
 	if err := os.WriteFile(plainPath, []byte("hello world"), 0o644); err != nil {
 		t.Fatal(err)
@@ -171,6 +222,9 @@ func TestPeekAndDetectFileKind(t *testing.T) {
 	if err != nil || kind != FileKindPlain {
 		t.Fatalf("plain kind=%v err=%v", kind, err)
 	}
+	if _, err := PeekEncryptHeader(plainPath); !errors.Is(err, ErrInvalidMagic) {
+		t.Fatalf("PeekEncryptHeader(short plain): got %v, want ErrInvalidMagic", err)
+	}
 
 	encPath := filepath.Join(dir, "enc.celo")
 	hdr := EncryptHeader{
@@ -178,7 +232,7 @@ func TestPeekAndDetectFileKind(t *testing.T) {
 		KeyMode:   KeyModeKeyFile,
 		ChunkSize: DefaultChunkSize,
 	}
-	rawHdr, err := hdr.MarshalBinary()
+	rawHdr, err := hdr.Seal(bytes.Repeat([]byte{0x66}, KeySize))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -202,7 +256,7 @@ func TestPeekAndDetectFileKind(t *testing.T) {
 		Sparse:       DefaultSparseConfig(),
 		EmbeddedKey:  [32]byte{1},
 	}
-	rawFtr, err := ftr.Seal(bytes.Repeat([]byte{0x55}, KeySize))
+	rawFtr, err := ftr.Seal(bytes.Repeat([]byte{0x55}, KeySize), sha256.Sum256([]byte("12345")))
 	if err != nil {
 		t.Fatal(err)
 	}

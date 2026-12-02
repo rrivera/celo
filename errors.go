@@ -46,6 +46,15 @@ var (
 	// ErrChunkOverflow indicates an encrypted stream exceeded the uint32 chunk
 	// counter limit (2^32 chunks).
 	ErrChunkOverflow = errors.New("celo: stream exceeds maximum chunk count")
+	// ErrIrregularFile indicates the target path is a symlink, FIFO, socket, or
+	// device node rather than a regular file.
+	ErrIrregularFile = errors.New("celo: path is not a regular file")
+	// ErrInvalidOptions indicates caller-supplied encryption, obfuscation, or
+	// KDF options are outside valid bounds.
+	ErrInvalidOptions = errors.New("celo: invalid options")
+	// ErrMissingExtension indicates the input file does not end with the
+	// expected extension to strip.
+	ErrMissingExtension = errors.New("celo: file does not have expected extension")
 )
 
 // FileError associates a file path and operation with an underlying error.

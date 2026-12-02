@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 
 	"github.com/rrivera/celo/internal/fileio"
 )
@@ -48,8 +49,8 @@ func ComputeSparseRanges(origSize int64, cfg SparseConfig) ([]ByteRange, error) 
 	if origSize < 0 {
 		return nil, fmt.Errorf("%w: negative file size %d", ErrCorruptFooter, origSize)
 	}
-	if err := cfg.Validate(); err != nil {
-		return nil, err
+	if err := cfg.validate(); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrCorruptFooter, err)
 	}
 	if origSize == 0 {
 		return nil, nil
@@ -65,13 +66,30 @@ func ComputeSparseRanges(origSize int64, cfg SparseConfig) ([]ByteRange, error) 
 	interval := int64(cfg.StrideInterval)
 	block := int64(cfg.StrideBlockSize)
 
-	var ranges []ByteRange
+	// Compute the first interior stride offset at or after head in O(1).
+	pos := interval
+	if head > 0 {
+		pos = ((head + interval - 1) / interval) * interval
+	}
+
+	var strideCount int64
+	if pos < tailStart {
+		strideCount = (tailStart-pos-1)/interval + 1
+	}
+	totalRanges := strideCount
+	if head > 0 {
+		totalRanges++
+	}
+	if tail > 0 {
+		totalRanges++
+	}
+	if totalRanges > MaxSparseRanges {
+		return nil, fmt.Errorf("%w: sparse range count %d exceeds maximum %d", ErrCorruptFooter, totalRanges, MaxSparseRanges)
+	}
+
+	ranges := make([]ByteRange, 0, totalRanges)
 	if head > 0 {
 		ranges = append(ranges, ByteRange{Offset: 0, Length: head})
-	}
-	pos := interval
-	for pos < head {
-		pos += interval
 	}
 	for pos < tailStart {
 		end := min(pos+block, tailStart)
@@ -86,7 +104,6 @@ func ComputeSparseRanges(origSize int64, cfg SparseConfig) ([]ByteRange, error) 
 	return ranges, nil
 }
 
-// resolveObfuscateExt returns the effective obfuscated file extension from opts.
 func resolveObfuscateExt(opts ObfuscateOptions) string {
 	if opts.HasCustomExt {
 		return opts.Extension
@@ -97,7 +114,7 @@ func resolveObfuscateExt(opts ObfuscateOptions) string {
 // checkDestinationAvailable verifies dstPath can be written to before any
 // in-place mutation begins on srcPath.
 func checkDestinationAvailable(srcPath, dstPath string, overwrite bool) error {
-	if fileio.SamePathOrFile(srcPath, dstPath) {
+	if filepath.Clean(srcPath) == filepath.Clean(dstPath) {
 		return nil
 	}
 	fi, err := os.Lstat(dstPath)
@@ -109,6 +126,9 @@ func checkDestinationAvailable(srcPath, dstPath string, overwrite bool) error {
 	}
 	if fi.IsDir() {
 		return ErrIsDirectory
+	}
+	if !fi.Mode().IsRegular() {
+		return ErrIrregularFile
 	}
 	if !overwrite {
 		return ErrDestinationExists
@@ -129,13 +149,76 @@ func makeRangeIV(baseNonce [16]byte, offset int64) [16]byte {
 	return iv
 }
 
+// hashFileRanges computes the SHA-256 digest over all sparse ranges in f
+// without mutating the file, honoring ctx cancellation between reads.
+func hashFileRanges(ctx context.Context, f *os.File, ranges []ByteRange) ([32]byte, error) {
+	const bufSize = 64 << 10
+	buf := make([]byte, bufSize)
+	defer clear(buf)
+
+	h := sha256.New()
+	for _, r := range ranges {
+		remaining := r.Length
+		off := r.Offset
+		for remaining > 0 {
+			if err := ctx.Err(); err != nil {
+				return [32]byte{}, err
+			}
+			chunk := int(min(remaining, bufSize))
+			if _, err := f.ReadAt(buf[:chunk], off); err != nil {
+				return [32]byte{}, err
+			}
+			h.Write(buf[:chunk])
+			off += int64(chunk)
+			remaining -= int64(chunk)
+		}
+	}
+
+	var sum [32]byte
+	copy(sum[:], h.Sum(nil))
+	return sum, nil
+}
+
+// rollbackRanges reverses any already-written range prefixes using the exact
+// per-range AES-CTR keystream so an OS I/O error leaves the file intact.
+func rollbackRanges(f *os.File, block cipher.Block, baseNonce [16]byte, written []ByteRange) {
+	const bufSize = 64 << 10
+	buf := make([]byte, bufSize)
+	defer clear(buf)
+
+	for _, w := range written {
+		if w.Length <= 0 {
+			continue
+		}
+		iv := makeRangeIV(baseNonce, w.Offset)
+		stream := cipher.NewCTR(block, iv[:])
+
+		remaining := w.Length
+		off := w.Offset
+		for remaining > 0 {
+			chunk := int(min(remaining, bufSize))
+			if _, err := f.ReadAt(buf[:chunk], off); err != nil {
+				return
+			}
+			stream.XORKeyStream(buf[:chunk], buf[:chunk])
+			if _, err := f.WriteAt(buf[:chunk], off); err != nil {
+				return
+			}
+			off += int64(chunk)
+			remaining -= int64(chunk)
+		}
+	}
+}
+
 // transformRangesInPlace XORs each range in f with its per-range AES-256-CTR
-// keystream using 64 KiB ReadAt/WriteAt buffers. Because CTR mode is its own
-// inverse, the same routine performs both obfuscation and unobfuscation.
-func transformRangesInPlace(ctx context.Context, f *os.File, ctrKey []byte, baseNonce [16]byte, ranges []ByteRange, onProgress ProgressFunc) error {
+// keystream using 64 KiB ReadAt/WriteAt buffers and returns the SHA-256 digest
+// of the transformed output bytes. Once in-place mutation begins, cooperative
+// context cancellation is intentionally deferred so the fast sparse pass cannot
+// stop half-way; unexpected I/O errors trigger an automatic CTR rollback.
+func transformRangesInPlace(f *os.File, ctrKey []byte, baseNonce [16]byte, ranges []ByteRange, onProgress ProgressFunc) ([32]byte, error) {
 	block, err := aes.NewCipher(ctrKey)
 	if err != nil {
-		return fmt.Errorf("celo: create aes cipher: %w", err)
+		return [32]byte{}, fmt.Errorf("celo: create aes cipher: %w", err)
 	}
 
 	var totalBytes int64
@@ -147,34 +230,49 @@ func transformRangesInPlace(ctx context.Context, f *os.File, ctrKey []byte, base
 	buf := make([]byte, bufSize)
 	defer clear(buf)
 
+	h := sha256.New()
+	written := make([]ByteRange, 0, len(ranges))
 	var processed int64
+
 	for _, r := range ranges {
 		iv := makeRangeIV(baseNonce, r.Offset)
 		stream := cipher.NewCTR(block, iv[:])
 
 		remaining := r.Length
 		off := r.Offset
+		var rangeWritten int64
 		for remaining > 0 {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
 			chunk := int(min(remaining, bufSize))
 			if _, err := f.ReadAt(buf[:chunk], off); err != nil {
-				return err
+				if rangeWritten > 0 {
+					written = append(written, ByteRange{Offset: r.Offset, Length: rangeWritten})
+				}
+				rollbackRanges(f, block, baseNonce, written)
+				return [32]byte{}, err
 			}
 			stream.XORKeyStream(buf[:chunk], buf[:chunk])
 			if _, err := f.WriteAt(buf[:chunk], off); err != nil {
-				return err
+				if rangeWritten > 0 {
+					written = append(written, ByteRange{Offset: r.Offset, Length: rangeWritten})
+				}
+				rollbackRanges(f, block, baseNonce, written)
+				return [32]byte{}, err
 			}
+			h.Write(buf[:chunk])
 			off += int64(chunk)
 			remaining -= int64(chunk)
+			rangeWritten += int64(chunk)
 			processed += int64(chunk)
 			if onProgress != nil {
 				onProgress(processed, totalBytes)
 			}
 		}
+		written = append(written, ByteRange{Offset: r.Offset, Length: rangeWritten})
 	}
-	return nil
+
+	var sum [32]byte
+	copy(sum[:], h.Sum(nil))
+	return sum, nil
 }
 
 // ObfuscateFile transforms path in-place using sparse AES-256-CTR, appends the
@@ -183,6 +281,15 @@ func transformRangesInPlace(ctx context.Context, f *os.File, ctrKey []byte, base
 func ObfuscateFile(ctx context.Context, path string, cred Credential, opts ObfuscateOptions) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
+	}
+
+	if _, err := fileio.LstatRegular(path); err != nil {
+		return "", mapFileIOErr("stat", path, err)
+	}
+
+	ext := resolveObfuscateExt(opts)
+	if err := fileio.ValidateExtension(ext); err != nil {
+		return "", mapFileIOErr("obfuscate", path, err)
 	}
 
 	kind, err := DetectFileKind(path)
@@ -196,7 +303,6 @@ func ObfuscateFile(ctx context.Context, path string, cred Credential, opts Obfus
 		return "", &FileError{Op: "obfuscate", Path: path, Err: ErrAlreadyObfuscated}
 	}
 
-	ext := resolveObfuscateExt(opts)
 	dstPath := fileio.OutputPathForAddExt(path, ext)
 	// Pre-flight check BEFORE opening for write or mutating any byte.
 	if err := checkDestinationAvailable(path, dstPath, opts.Overwrite); err != nil {
@@ -212,10 +318,13 @@ func ObfuscateFile(ctx context.Context, path string, cred Credential, opts Obfus
 	}
 
 	kdf := opts.KDF
-	if cred.Mode() == KeyModePhrase && kdf == (KDFParams{}) {
-		kdf = DefaultKDFParams()
-	}
-	if cred.Mode() != KeyModePhrase {
+	if cred.Mode() == KeyModePhrase {
+		if kdf == (KDFParams{}) {
+			kdf = DefaultKDFParams()
+		} else if err := kdf.Validate(); err != nil {
+			return "", &FileError{Op: "obfuscate", Path: path, Err: err}
+		}
+	} else {
 		kdf = KDFParams{}
 	}
 
@@ -236,6 +345,11 @@ func ObfuscateFile(ctx context.Context, path string, cred Credential, opts Obfus
 	defer clear(macKey)
 	defer clear(embeddedKey)
 
+	// Final safe cancellation point before modifying any bytes on disk.
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+
 	f, err := os.OpenFile(path, os.O_RDWR, 0)
 	if err != nil {
 		return "", &FileError{Op: "open", Path: path, Err: err}
@@ -249,6 +363,10 @@ func ObfuscateFile(ctx context.Context, path string, cred Credential, opts Obfus
 	if fi.IsDir() {
 		_ = f.Close()
 		return "", &FileError{Op: "obfuscate", Path: path, Err: ErrIsDirectory}
+	}
+	if !fi.Mode().IsRegular() {
+		_ = f.Close()
+		return "", &FileError{Op: "obfuscate", Path: path, Err: ErrIrregularFile}
 	}
 	origSize := fi.Size()
 
@@ -271,17 +389,38 @@ func ObfuscateFile(ctx context.Context, path string, cred Credential, opts Obfus
 	if cred.Mode() == KeyModeKeyless {
 		copy(ftr.EmbeddedKey[:], embeddedKey)
 	}
-	rawFooter, err := ftr.Seal(macKey)
+	if err := ftr.Validate(); err != nil {
+		_ = f.Close()
+		return "", &FileError{Op: "obfuscate", Path: path, Err: err}
+	}
+
+	// Reserve and persist the 160-byte footer slot before mutating byte 0 so
+	// ENOSPC or quota failures leave the original file completely untouched.
+	provisional := ftr.marshalWithoutMAC()
+	if _, err := f.WriteAt(provisional[:], origSize); err != nil {
+		_ = f.Truncate(origSize)
+		_ = f.Close()
+		return "", &FileError{Op: "write footer", Path: path, Err: err}
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Truncate(origSize)
+		_ = f.Close()
+		return "", &FileError{Op: "sync footer", Path: path, Err: err}
+	}
+
+	cipherHash, err := transformRangesInPlace(f, ctrKey, baseNonce, ranges, opts.OnProgress)
+	if err != nil {
+		_ = f.Truncate(origSize)
+		_ = f.Sync()
+		_ = f.Close()
+		return "", &FileError{Op: "obfuscate", Path: path, Err: err}
+	}
+
+	rawFooter, err := ftr.Seal(macKey, cipherHash)
 	if err != nil {
 		_ = f.Close()
 		return "", &FileError{Op: "obfuscate", Path: path, Err: err}
 	}
-
-	if err := transformRangesInPlace(ctx, f, ctrKey, baseNonce, ranges, opts.OnProgress); err != nil {
-		_ = f.Close()
-		return "", &FileError{Op: "obfuscate", Path: path, Err: err}
-	}
-
 	if _, err := f.WriteAt(rawFooter[:], origSize); err != nil {
 		_ = f.Close()
 		return "", &FileError{Op: "write footer", Path: path, Err: err}
@@ -299,12 +438,27 @@ func ObfuscateFile(ctx context.Context, path string, cred Credential, opts Obfus
 	return dstPath, nil
 }
 
-// UnobfuscateFile verifies the CLOB v2 footer MAC before mutating any byte,
-// reverses the sparse AES-256-CTR transformation in-place, strips the 160-byte
-// footer via Truncate, and strips the configured extension (default ".celob").
+// UnobfuscateFile verifies the CLOB v2 footer and ciphertext-range MAC before
+// mutating any byte, reverses the sparse AES-256-CTR transformation in-place,
+// strips the 160-byte footer via Truncate, and strips the configured extension
+// (default ".celob").
 func UnobfuscateFile(ctx context.Context, path string, cred Credential, opts ObfuscateOptions) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
+	}
+
+	if _, err := fileio.LstatRegular(path); err != nil {
+		return "", mapFileIOErr("stat", path, err)
+	}
+
+	ext := resolveObfuscateExt(opts)
+	if err := fileio.ValidateExtension(ext); err != nil {
+		return "", mapFileIOErr("unobfuscate", path, err)
+	}
+
+	dstPath := fileio.OutputPathForStripExt(path, ext)
+	if (!opts.HasCustomExt || ext != "") && dstPath == path {
+		return "", &FileError{Op: "unobfuscate", Path: path, Err: ErrMissingExtension}
 	}
 
 	ftr, err := PeekObfuscateFooter(path)
@@ -312,8 +466,6 @@ func UnobfuscateFile(ctx context.Context, path string, cred Credential, opts Obf
 		return "", err
 	}
 
-	ext := resolveObfuscateExt(opts)
-	dstPath := fileio.OutputPathForStripExt(path, ext)
 	// Pre-flight destination collision check BEFORE opening for write or mutating any byte.
 	if err := checkDestinationAvailable(path, dstPath, opts.Overwrite); err != nil {
 		return "", &FileError{Op: "unobfuscate", Path: dstPath, Err: err}
@@ -341,9 +493,8 @@ func UnobfuscateFile(ctx context.Context, path string, cred Credential, opts Obf
 	defer clear(ctrKey)
 	defer clear(macKey)
 
-	// Authenticate footer BEFORE mutating a single byte of the file.
-	if err := ftr.VerifyMAC(macKey); err != nil {
-		return "", &FileError{Op: "unobfuscate", Path: path, Err: err}
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
 
 	origSize := int64(ftr.OriginalSize)
@@ -357,7 +508,24 @@ func UnobfuscateFile(ctx context.Context, path string, cred Credential, opts Obf
 		return "", &FileError{Op: "open", Path: path, Err: err}
 	}
 
-	if err := transformRangesInPlace(ctx, f, ctrKey, ftr.BaseNonce, ranges, opts.OnProgress); err != nil {
+	// Authenticate both footer metadata and transformed ciphertext ranges BEFORE
+	// mutating a single byte of the file.
+	cipherHash, err := hashFileRanges(ctx, f, ranges)
+	if err != nil {
+		_ = f.Close()
+		return "", &FileError{Op: "unobfuscate", Path: path, Err: err}
+	}
+	if err := ftr.VerifyMAC(macKey, cipherHash); err != nil {
+		_ = f.Close()
+		return "", &FileError{Op: "unobfuscate", Path: path, Err: err}
+	}
+
+	if err := ctx.Err(); err != nil {
+		_ = f.Close()
+		return "", err
+	}
+
+	if _, err := transformRangesInPlace(f, ctrKey, ftr.BaseNonce, ranges, opts.OnProgress); err != nil {
 		_ = f.Close()
 		return "", &FileError{Op: "unobfuscate", Path: path, Err: err}
 	}

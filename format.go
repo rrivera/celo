@@ -5,17 +5,22 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
+
+	"github.com/rrivera/celo/internal/fileio"
 )
 
 const (
 	// FormatVersion is the Celo v2 binary format version byte.
 	FormatVersion uint8 = 0x02
 
-	// EncryptHeaderSize is the fixed size in bytes of the CELO v2 header.
-	EncryptHeaderSize = 72
+	// EncryptHeaderSize is the fixed size in bytes of the CELO v2 header
+	// (72-byte metadata body plus 32-byte key-committing HeaderMAC).
+	EncryptHeaderSize = 104
 	// ObfuscateFooterSize is the fixed size in bytes of the CLOB v2 footer.
 	ObfuscateFooterSize = 160
 
@@ -25,6 +30,17 @@ const (
 	MinChunkSize uint32 = 4096
 	// MaxChunkSize is the maximum valid chunk size (4 MiB).
 	MaxChunkSize uint32 = 4 * 1024 * 1024
+
+	// MinStrideBlockSize is the minimum valid interior stride block size (4 KiB).
+	MinStrideBlockSize uint32 = 4 << 10
+	// MinStrideInterval is the minimum valid spacing between interior stride blocks (64 KiB).
+	MinStrideInterval uint32 = 64 << 10
+	// MaxSparseHeadSize is the maximum valid leading sparse obfuscation region (64 MiB).
+	MaxSparseHeadSize uint32 = 64 << 20
+	// MaxSparseTailSize is the maximum valid trailing sparse obfuscation region (64 MiB).
+	MaxSparseTailSize uint32 = 64 << 20
+	// MaxSparseRanges caps total ByteRange entries to bound memory and I/O on untrusted footers.
+	MaxSparseRanges = 100_000
 
 	// DefaultEncryptExt is the default extension appended to encrypted files.
 	DefaultEncryptExt = "celo"
@@ -52,16 +68,17 @@ const (
 	FileKindObfuscated
 )
 
-// EncryptHeader is the 72-byte authenticated header at the start of a CELO v2
-// stream:
+// EncryptHeader is the 104-byte authenticated, key-committed header at the
+// start of a CELO v2 stream:
 //
-//	[0..8)   Magic ("\x0a\x1aCELO\x0a\x1a")
-//	[8..10)  Version, KeyMode
-//	[10..16) Flags (uint16 LE), ChunkSize (uint32 LE)
-//	[16..25) KDFTime (uint32 LE), KDFMemoryKiB (uint32 LE), KDFThreads (uint8)
-//	[25..32) Reserved (zero bytes)
-//	[32..64) Salt (32 random bytes)
-//	[64..72) NoncePrefix (8 random bytes)
+//	[0..8)    Magic ("\x0a\x1aCELO\x0a\x1a")
+//	[8..10)   Version, KeyMode
+//	[10..16)  Flags (uint16 LE), ChunkSize (uint32 LE)
+//	[16..25)  KDFTime (uint32 LE), KDFMemoryKiB (uint32 LE), KDFThreads (uint8)
+//	[25..32)  Reserved (zero bytes)
+//	[32..64)  Salt (32 random bytes)
+//	[64..72)  NoncePrefix (8 random bytes)
+//	[72..104) HeaderMAC (HMAC-SHA256 over [0..72))
 type EncryptHeader struct {
 	// Version is the format version byte (must equal FormatVersion).
 	Version uint8
@@ -78,6 +95,8 @@ type EncryptHeader struct {
 	Salt [32]byte
 	// NoncePrefix is the per-file random 8-byte prefix for chunk GCM nonces.
 	NoncePrefix [8]byte
+	// HeaderMAC is the HMAC-SHA256 tag committing the encryption key and header metadata.
+	HeaderMAC [32]byte
 }
 
 // Validate checks all EncryptHeader fields against v2 format bounds.
@@ -93,8 +112,8 @@ func (h EncryptHeader) Validate() error {
 	}
 	switch h.KeyMode {
 	case KeyModePhrase:
-		if err := h.KDF.Validate(); err != nil {
-			return err
+		if err := h.KDF.validate(); err != nil {
+			return fmt.Errorf("%w: %v", ErrCorruptHeader, err)
 		}
 	case KeyModeKeyFile:
 		if h.KDF.Time != 0 || h.KDF.MemoryKiB != 0 || h.KDF.Threads != 0 {
@@ -106,12 +125,10 @@ func (h EncryptHeader) Validate() error {
 	return nil
 }
 
-// MarshalBinary encodes the EncryptHeader into its fixed 72-byte wire format.
-func (h EncryptHeader) MarshalBinary() ([EncryptHeaderSize]byte, error) {
+// marshalWithoutMAC serializes all header fields into bytes [0:72], leaving
+// the HeaderMAC slot [72:104] zeroed for MAC computation.
+func (h EncryptHeader) marshalWithoutMAC() [EncryptHeaderSize]byte {
 	var out [EncryptHeaderSize]byte
-	if err := h.Validate(); err != nil {
-		return out, err
-	}
 	copy(out[0:8], EncryptMagic[:])
 	out[8] = h.Version
 	out[9] = byte(h.KeyMode)
@@ -123,21 +140,60 @@ func (h EncryptHeader) MarshalBinary() ([EncryptHeaderSize]byte, error) {
 	// out[25:32] reserved zeros
 	copy(out[32:64], h.Salt[:])
 	copy(out[64:72], h.NoncePrefix[:])
+	return out
+}
+
+// computeHeaderMAC calculates HMAC-SHA256 over the header body [0:72].
+func computeHeaderMAC(macKey []byte, raw *[EncryptHeaderSize]byte) []byte {
+	mac := hmac.New(sha256.New, macKey)
+	mac.Write(raw[0:72])
+	return mac.Sum(nil)
+}
+
+// Seal validates the header, computes HMAC-SHA256 over header[0:72], stores
+// HeaderMAC, and returns the serialized 104-byte wire header.
+func (h *EncryptHeader) Seal(macKey []byte) ([EncryptHeaderSize]byte, error) {
+	var out [EncryptHeaderSize]byte
+	if len(macKey) != KeySize {
+		return out, fmt.Errorf("%w: header mac key length %d, want %d", ErrCorruptHeader, len(macKey), KeySize)
+	}
+	if err := h.Validate(); err != nil {
+		return out, err
+	}
+	out = h.marshalWithoutMAC()
+	sum := computeHeaderMAC(macKey, &out)
+	copy(h.HeaderMAC[:], sum)
+	copy(out[72:104], sum)
 	return out, nil
 }
 
-// UnmarshalEncryptHeader decodes and validates a 72-byte CELO v2 header.
+// VerifyMAC checks the header's HMAC-SHA256 commitment tag against macKey in
+// constant time.
+func (h EncryptHeader) VerifyMAC(macKey []byte) error {
+	if len(macKey) != KeySize {
+		return ErrAuthFailed
+	}
+	raw := h.marshalWithoutMAC()
+	expected := computeHeaderMAC(macKey, &raw)
+	if !hmac.Equal(expected, h.HeaderMAC[:]) {
+		return ErrAuthFailed
+	}
+	return nil
+}
+
+// UnmarshalEncryptHeader decodes and validates a 104-byte CELO v2 header.
 func UnmarshalEncryptHeader(buf []byte) (EncryptHeader, error) {
-	if len(buf) < EncryptHeaderSize {
-		return EncryptHeader{}, fmt.Errorf("%w: header truncated (%d bytes)", ErrCorruptHeader, len(buf))
+	if len(buf) < len(EncryptMagic) {
+		return EncryptHeader{}, ErrInvalidMagic
 	}
 	if !bytes.Equal(buf[0:8], EncryptMagic[:]) {
 		return EncryptHeader{}, ErrInvalidMagic
 	}
-	for _, b := range buf[25:32] {
-		if b != 0 {
-			return EncryptHeader{}, fmt.Errorf("%w: non-zero reserved header bytes", ErrCorruptHeader)
-		}
+	if len(buf) < EncryptHeaderSize {
+		return EncryptHeader{}, fmt.Errorf("%w: header truncated (%d bytes)", ErrCorruptHeader, len(buf))
+	}
+	if !isAllZero(buf[25:32]) {
+		return EncryptHeader{}, fmt.Errorf("%w: non-zero reserved header bytes", ErrCorruptHeader)
 	}
 	h := EncryptHeader{
 		Version:   buf[8],
@@ -152,6 +208,7 @@ func UnmarshalEncryptHeader(buf []byte) (EncryptHeader, error) {
 	}
 	copy(h.Salt[:], buf[32:64])
 	copy(h.NoncePrefix[:], buf[64:72])
+	copy(h.HeaderMAC[:], buf[72:104])
 
 	if err := h.Validate(); err != nil {
 		return EncryptHeader{}, err
@@ -183,22 +240,38 @@ func DefaultSparseConfig() SparseConfig {
 	}
 }
 
+// validate checks SparseConfig bounds without attaching a caller-specific sentinel.
+func (s SparseConfig) validate() error {
+	if s.HeadSize == 0 && s.TailSize == 0 {
+		return errors.New("head and tail sizes cannot both be zero")
+	}
+	if s.HeadSize > MaxSparseHeadSize {
+		return fmt.Errorf("head size %d exceeds maximum %d", s.HeadSize, MaxSparseHeadSize)
+	}
+	if s.TailSize > MaxSparseTailSize {
+		return fmt.Errorf("tail size %d exceeds maximum %d", s.TailSize, MaxSparseTailSize)
+	}
+	if s.StrideInterval < MinStrideInterval {
+		return fmt.Errorf("stride interval %d must be >= %d", s.StrideInterval, MinStrideInterval)
+	}
+	if s.StrideBlockSize < MinStrideBlockSize || s.StrideBlockSize > s.StrideInterval {
+		return fmt.Errorf("stride block size %d invalid for interval %d (min %d)", s.StrideBlockSize, s.StrideInterval, MinStrideBlockSize)
+	}
+	return nil
+}
+
 // Validate checks that SparseConfig parameters are non-degenerate and bounded.
 func (s SparseConfig) Validate() error {
-	if s.HeadSize == 0 && s.TailSize == 0 {
-		return fmt.Errorf("%w: head and tail sizes cannot both be zero", ErrCorruptFooter)
-	}
-	if s.StrideInterval == 0 {
-		return fmt.Errorf("%w: stride interval must be > 0", ErrCorruptFooter)
-	}
-	if s.StrideBlockSize == 0 || s.StrideBlockSize > s.StrideInterval {
-		return fmt.Errorf("%w: stride block size %d invalid for interval %d", ErrCorruptFooter, s.StrideBlockSize, s.StrideInterval)
+	if err := s.validate(); err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidOptions, err)
 	}
 	return nil
 }
 
 // ObfuscateFooter is the 160-byte authenticated footer appended to CLOB v2
-// files:
+// files. In KeyModeKeyless, FooterMAC guards against accidental corruption or
+// misuse; in keyed modes it authenticates both metadata and all transformed
+// ciphertext ranges:
 //
 //	[0..4)     Version, KeyMode, Flags (uint16 LE)
 //	[4..12)    OriginalSize (uint64 LE)
@@ -208,7 +281,7 @@ func (s SparseConfig) Validate() error {
 //	[40..72)   Salt (32 random bytes)
 //	[72..88)   BaseNonce (16 random bytes)
 //	[88..120)  EmbeddedKey (32 random bytes for KeyModeKeyless, zero otherwise)
-//	[120..152) FooterMAC (HMAC-SHA256 over [0..120) || [152..160))
+//	[120..152) FooterMAC (HMAC-SHA256 over [0..120) || [152..160) || SHA256(ranges))
 //	[152..160) Magic ("\x0a\x1aCLOB\x0a\x1a")
 type ObfuscateFooter struct {
 	// Version is the format version byte (must equal FormatVersion).
@@ -231,11 +304,11 @@ type ObfuscateFooter struct {
 	// EmbeddedKey is the embedded 32-byte key in KeyModeKeyless; all zeros
 	// otherwise.
 	EmbeddedKey [32]byte
-	// FooterMAC is the HMAC-SHA256 authenticating all footer metadata and magic.
+	// FooterMAC is the HMAC-SHA256 authenticating footer metadata, magic, and
+	// transformed ciphertext ranges.
 	FooterMAC [32]byte
 }
 
-// isAllZero reports whether every byte in b is zero.
 func isAllZero(b []byte) bool {
 	for _, v := range b {
 		if v != 0 {
@@ -253,8 +326,11 @@ func (f ObfuscateFooter) Validate() error {
 	if f.Flags != 0 {
 		return fmt.Errorf("%w: non-zero footer flags 0x%04x", ErrCorruptFooter, f.Flags)
 	}
-	if err := f.Sparse.Validate(); err != nil {
-		return err
+	if f.OriginalSize > uint64(math.MaxInt64-ObfuscateFooterSize) {
+		return fmt.Errorf("%w: original size %d exceeds int64 bounds", ErrCorruptFooter, f.OriginalSize)
+	}
+	if err := f.Sparse.validate(); err != nil {
+		return fmt.Errorf("%w: %v", ErrCorruptFooter, err)
 	}
 	switch f.KeyMode {
 	case KeyModeKeyless:
@@ -265,7 +341,7 @@ func (f ObfuscateFooter) Validate() error {
 			return fmt.Errorf("%w: empty embedded key in keyless mode", ErrCorruptFooter)
 		}
 	case KeyModePhrase:
-		if err := f.KDF.Validate(); err != nil {
+		if err := f.KDF.validate(); err != nil {
 			return fmt.Errorf("%w: %v", ErrCorruptFooter, err)
 		}
 		if !isAllZero(f.EmbeddedKey[:]) {
@@ -308,18 +384,20 @@ func (f ObfuscateFooter) marshalWithoutMAC() [ObfuscateFooterSize]byte {
 	return out
 }
 
-// computeFooterMAC calculates HMAC-SHA256 over the footer body [0:120] and
-// trailing magic [152:160], excluding the MAC field [120:152] itself.
-func computeFooterMAC(macKey []byte, raw *[ObfuscateFooterSize]byte) []byte {
+// computeFooterMAC calculates HMAC-SHA256 over footer[0:120], trailing magic
+// [152:160], and the SHA-256 digest of all transformed ciphertext ranges.
+func computeFooterMAC(macKey []byte, raw *[ObfuscateFooterSize]byte, cipherHash [32]byte) []byte {
 	mac := hmac.New(sha256.New, macKey)
 	mac.Write(raw[0:120])
 	mac.Write(raw[152:160])
+	mac.Write(cipherHash[:])
 	return mac.Sum(nil)
 }
 
 // Seal validates the footer, computes HMAC-SHA256 over footer[0:120] ||
-// footer[152:160], stores FooterMAC, and returns the serialized 160-byte footer.
-func (f *ObfuscateFooter) Seal(macKey []byte) ([ObfuscateFooterSize]byte, error) {
+// footer[152:160] || cipherHash, stores FooterMAC, and returns the serialized
+// 160-byte footer.
+func (f *ObfuscateFooter) Seal(macKey []byte, cipherHash [32]byte) ([ObfuscateFooterSize]byte, error) {
 	var out [ObfuscateFooterSize]byte
 	if len(macKey) != KeySize {
 		return out, fmt.Errorf("%w: mac key length %d, want %d", ErrCorruptFooter, len(macKey), KeySize)
@@ -328,7 +406,7 @@ func (f *ObfuscateFooter) Seal(macKey []byte) ([ObfuscateFooterSize]byte, error)
 		return out, err
 	}
 	out = f.marshalWithoutMAC()
-	sum := computeFooterMAC(macKey, &out)
+	sum := computeFooterMAC(macKey, &out, cipherHash)
 	copy(f.FooterMAC[:], sum)
 	copy(out[120:152], sum)
 	return out, nil
@@ -373,31 +451,46 @@ func UnmarshalObfuscateFooter(buf []byte) (ObfuscateFooter, error) {
 	return f, nil
 }
 
-// VerifyMAC checks the footer's HMAC-SHA256 tag against macKey in constant time.
-func (f ObfuscateFooter) VerifyMAC(macKey []byte) error {
+// VerifyMAC checks the footer's HMAC-SHA256 tag against macKey and cipherHash
+// in constant time.
+func (f ObfuscateFooter) VerifyMAC(macKey []byte, cipherHash [32]byte) error {
 	if len(macKey) != KeySize {
 		return ErrAuthFailed
 	}
 	raw := f.marshalWithoutMAC()
-	expected := computeFooterMAC(macKey, &raw)
+	expected := computeFooterMAC(macKey, &raw, cipherHash)
 	if !hmac.Equal(expected, f.FooterMAC[:]) {
 		return ErrAuthFailed
 	}
 	return nil
 }
 
-// PeekEncryptHeader reads and validates the 72-byte CELO v2 header from path.
+// PeekEncryptHeader reads and validates the 104-byte CELO v2 header from path
+// without following symlinks.
 func PeekEncryptHeader(path string) (EncryptHeader, error) {
+	if _, err := fileio.LstatRegular(path); err != nil {
+		return EncryptHeader{}, mapFileIOErr("stat", path, err)
+	}
+
 	f, err := os.Open(path)
 	if err != nil {
 		return EncryptHeader{}, &FileError{Op: "open", Path: path, Err: err}
 	}
-	defer f.Close()
 
 	var buf [EncryptHeaderSize]byte
-	if _, err := io.ReadFull(f, buf[:]); err != nil {
-		return EncryptHeader{}, &FileError{Op: "read header", Path: path, Err: fmt.Errorf("%w: %v", ErrCorruptHeader, err)}
+	n, readErr := io.ReadFull(f, buf[:])
+	closeErr := f.Close()
+	if readErr != nil {
+		if errors.Is(readErr, io.EOF) || errors.Is(readErr, io.ErrUnexpectedEOF) {
+			_, parseErr := UnmarshalEncryptHeader(buf[:n])
+			return EncryptHeader{}, &FileError{Op: "parse header", Path: path, Err: parseErr}
+		}
+		return EncryptHeader{}, &FileError{Op: "read header", Path: path, Err: readErr}
 	}
+	if closeErr != nil {
+		return EncryptHeader{}, &FileError{Op: "close", Path: path, Err: closeErr}
+	}
+
 	hdr, err := UnmarshalEncryptHeader(buf[:])
 	if err != nil {
 		return EncryptHeader{}, &FileError{Op: "parse header", Path: path, Err: err}
@@ -405,29 +498,32 @@ func PeekEncryptHeader(path string) (EncryptHeader, error) {
 	return hdr, nil
 }
 
-// PeekObfuscateFooter reads and validates the 160-byte CLOB v2 footer from path.
+// PeekObfuscateFooter reads and validates the 160-byte CLOB v2 footer from path
+// without following symlinks.
 func PeekObfuscateFooter(path string) (ObfuscateFooter, error) {
-	f, err := os.Open(path)
+	fi, err := fileio.LstatRegular(path)
 	if err != nil {
-		return ObfuscateFooter{}, &FileError{Op: "open", Path: path, Err: err}
-	}
-	defer f.Close()
-
-	fi, err := f.Stat()
-	if err != nil {
-		return ObfuscateFooter{}, &FileError{Op: "stat", Path: path, Err: err}
-	}
-	if fi.IsDir() {
-		return ObfuscateFooter{}, &FileError{Op: "stat", Path: path, Err: ErrIsDirectory}
+		return ObfuscateFooter{}, mapFileIOErr("stat", path, err)
 	}
 	if fi.Size() < ObfuscateFooterSize {
 		return ObfuscateFooter{}, &FileError{Op: "read footer", Path: path, Err: ErrInvalidMagic}
 	}
 
-	var buf [ObfuscateFooterSize]byte
-	if _, err := f.ReadAt(buf[:], fi.Size()-ObfuscateFooterSize); err != nil {
-		return ObfuscateFooter{}, &FileError{Op: "read footer", Path: path, Err: err}
+	f, err := os.Open(path)
+	if err != nil {
+		return ObfuscateFooter{}, &FileError{Op: "open", Path: path, Err: err}
 	}
+
+	var buf [ObfuscateFooterSize]byte
+	_, readErr := f.ReadAt(buf[:], fi.Size()-ObfuscateFooterSize)
+	closeErr := f.Close()
+	if readErr != nil {
+		return ObfuscateFooter{}, &FileError{Op: "read footer", Path: path, Err: readErr}
+	}
+	if closeErr != nil {
+		return ObfuscateFooter{}, &FileError{Op: "close", Path: path, Err: closeErr}
+	}
+
 	ftr, err := UnmarshalObfuscateFooter(buf[:])
 	if err != nil {
 		return ObfuscateFooter{}, &FileError{Op: "parse footer", Path: path, Err: err}
@@ -439,34 +535,43 @@ func PeekObfuscateFooter(path string) (ObfuscateFooter, error) {
 }
 
 // DetectFileKind inspects path's leading and trailing magic bytes without
-// reading the entire file.
+// reading the entire file or following symlinks.
 func DetectFileKind(path string) (FileKind, error) {
+	fi, err := fileio.LstatRegular(path)
+	if err != nil {
+		return FileKindPlain, mapFileIOErr("stat", path, err)
+	}
+
 	f, err := os.Open(path)
 	if err != nil {
 		return FileKindPlain, &FileError{Op: "open", Path: path, Err: err}
 	}
-	defer f.Close()
 
-	fi, err := f.Stat()
-	if err != nil {
-		return FileKindPlain, &FileError{Op: "stat", Path: path, Err: err}
-	}
-	if fi.IsDir() {
-		return FileKindPlain, &FileError{Op: "stat", Path: path, Err: ErrIsDirectory}
-	}
-
+	kind := FileKindPlain
 	size := fi.Size()
 	if size >= EncryptHeaderSize {
 		var head [8]byte
-		if _, err := f.ReadAt(head[:], 0); err == nil && bytes.Equal(head[:], EncryptMagic[:]) {
-			return FileKindEncrypted, nil
+		if _, err := f.ReadAt(head[:], 0); err != nil {
+			_ = f.Close()
+			return FileKindPlain, &FileError{Op: "read magic", Path: path, Err: err}
+		}
+		if bytes.Equal(head[:], EncryptMagic[:]) {
+			kind = FileKindEncrypted
 		}
 	}
-	if size >= ObfuscateFooterSize {
+	if kind == FileKindPlain && size >= ObfuscateFooterSize {
 		var tail [8]byte
-		if _, err := f.ReadAt(tail[:], size-8); err == nil && bytes.Equal(tail[:], ObfuscateMagic[:]) {
-			return FileKindObfuscated, nil
+		if _, err := f.ReadAt(tail[:], size-8); err != nil {
+			_ = f.Close()
+			return FileKindPlain, &FileError{Op: "read magic", Path: path, Err: err}
+		}
+		if bytes.Equal(tail[:], ObfuscateMagic[:]) {
+			kind = FileKindObfuscated
 		}
 	}
-	return FileKindPlain, nil
+
+	if err := f.Close(); err != nil {
+		return FileKindPlain, &FileError{Op: "close", Path: path, Err: err}
+	}
+	return kind, nil
 }

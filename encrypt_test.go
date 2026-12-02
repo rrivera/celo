@@ -18,7 +18,7 @@ func testFastKDF() KDFParams {
 }
 
 func TestEncryptDecryptStreamSizesAndModes(t *testing.T) {
-	sizes := []int{0, 1, 4095, 4096, 4097, 65535, 65536, 65537, 200_000}
+	sizes := []int{0, 1, 4095, 4096, 4097, 8192, 65535, 65536, 65537, 131072, 200_000}
 	phraseCred, err := FromPhrase([]byte("test-passphrase-123"))
 	if err != nil {
 		t.Fatal(err)
@@ -67,9 +67,16 @@ func TestEncryptDecryptStreamSizesAndModes(t *testing.T) {
 				}
 
 				var decBuf bytes.Buffer
-				err = DecryptStream(t.Context(), &decBuf, bytes.NewReader(encBuf.Bytes()), c.cred, StreamOptions{})
+				var decProg int64
+				err = DecryptStream(t.Context(), &decBuf, bytes.NewReader(encBuf.Bytes()), c.cred, StreamOptions{
+					TotalBytes: int64(encBuf.Len()),
+					OnProgress: func(p, _ int64) { decProg = p },
+				})
 				if err != nil {
 					t.Fatalf("DecryptStream: %v", err)
+				}
+				if decProg != int64(encBuf.Len()) {
+					t.Fatalf("decrypt progress = %d, want %d", decProg, encBuf.Len())
 				}
 				if !bytes.Equal(decBuf.Bytes(), plain) {
 					t.Fatalf("decrypted plaintext mismatch for %d bytes", sz)
@@ -114,6 +121,13 @@ func TestDecryptStreamTamperDetection(t *testing.T) {
 			t.Fatalf("got %v, want ErrAuthFailed", err)
 		}
 	})
+	t.Run("header MAC bit flip", func(t *testing.T) {
+		bad := bytes.Clone(ct)
+		bad[EncryptHeaderSize-1] ^= 0x01
+		if err := DecryptStream(t.Context(), &bytes.Buffer{}, bytes.NewReader(bad), keyCred, StreamOptions{}); !errors.Is(err, ErrAuthFailed) {
+			t.Fatalf("got %v, want ErrAuthFailed", err)
+		}
+	})
 	t.Run("chunk 0 ciphertext bit flip", func(t *testing.T) {
 		bad := bytes.Clone(ct)
 		bad[EncryptHeaderSize+10] ^= 0x80
@@ -139,15 +153,24 @@ func TestDecryptStreamTamperDetection(t *testing.T) {
 			t.Fatalf("got %v, want ErrAuthFailed", err)
 		}
 	})
+	t.Run("trailing garbage bytes", func(t *testing.T) {
+		for _, extra := range [][]byte{{0x01}, bytes.Repeat([]byte{0xaa}, 16)} {
+			bad := append(bytes.Clone(ct), extra...)
+			if err := DecryptStream(t.Context(), &bytes.Buffer{}, bytes.NewReader(bad), keyCred, StreamOptions{}); !errors.Is(err, ErrAuthFailed) {
+				t.Fatalf("trailing %dB: got %v, want ErrAuthFailed", len(extra), err)
+			}
+		}
+	})
 	t.Run("truncate right after header", func(t *testing.T) {
 		bad := bytes.Clone(ct[:EncryptHeaderSize])
 		if err := DecryptStream(t.Context(), &bytes.Buffer{}, bytes.NewReader(bad), keyCred, StreamOptions{}); !errors.Is(err, ErrAuthFailed) {
 			t.Fatalf("got %v, want ErrAuthFailed", err)
 		}
 	})
-	t.Run("wrong key", func(t *testing.T) {
+	t.Run("wrong key rejected before chunk read", func(t *testing.T) {
 		wrong, _ := FromKeyBytes(bytes.Repeat([]byte{0x44}, KeySize))
-		if err := DecryptStream(t.Context(), &bytes.Buffer{}, bytes.NewReader(ct), wrong, StreamOptions{}); !errors.Is(err, ErrAuthFailed) {
+		// Supply only the header (no chunks) to prove HeaderMAC rejects wrong key immediately.
+		if err := DecryptStream(t.Context(), &bytes.Buffer{}, bytes.NewReader(ct[:EncryptHeaderSize]), wrong, StreamOptions{}); !errors.Is(err, ErrAuthFailed) {
 			t.Fatalf("got %v, want ErrAuthFailed", err)
 		}
 	})
@@ -156,13 +179,18 @@ func TestDecryptStreamTamperDetection(t *testing.T) {
 			t.Fatalf("got %v, want ErrKeyModeMismatch", err)
 		}
 	})
+	t.Run("invalid caller chunk size", func(t *testing.T) {
+		if err := EncryptStream(t.Context(), &bytes.Buffer{}, bytes.NewReader(plain), keyCred, StreamOptions{ChunkSize: 128}); !errors.Is(err, ErrInvalidOptions) {
+			t.Fatalf("got %v, want ErrInvalidOptions", err)
+		}
+	})
 }
 
 func TestEncryptDecryptFileSafetyAndCancellation(t *testing.T) {
 	dir := t.TempDir()
 	keyCred, _ := FromKeyBytes(bytes.Repeat([]byte{0x77}, KeySize))
 
-	// Review Focus #2: -rm-source + -ow + -ext "" must NOT delete the output file!
+	// -rm-source + -ow + -ext "" must NOT delete the output file!
 	src := filepath.Join(dir, "in_place.txt")
 	origData := []byte("important secret data")
 	if err := os.WriteFile(src, origData, 0o600); err != nil {
@@ -190,7 +218,12 @@ func TestEncryptDecryptFileSafetyAndCancellation(t *testing.T) {
 		t.Fatalf("re-encrypt: got %v, want ErrAlreadyEncrypted", err)
 	}
 
-	// Decrypting back in-place with RemoveSource=true also preserves the decrypted file.
+	// Decrypting a file lacking .celo without explicit -ext "" must NOT clobber source.
+	if _, err := DecryptFile(t.Context(), src, keyCred, FileOptions{Overwrite: true}); !errors.Is(err, ErrMissingExtension) {
+		t.Fatalf("decrypt without .celo suffix: got %v, want ErrMissingExtension", err)
+	}
+
+	// Decrypting back in-place with explicit HasCustomExt=true, Extension="" preserves the decrypted file.
 	decPath, err := DecryptFile(t.Context(), src, keyCred, FileOptions{
 		HasCustomExt: true,
 		Extension:    "",
@@ -205,22 +238,20 @@ func TestEncryptDecryptFileSafetyAndCancellation(t *testing.T) {
 		t.Fatalf("decrypted mismatch: err=%v got=%q", err, string(got))
 	}
 
-	// Symlink SameFile safety on Unix.
+	// Symlinks must be rejected with ErrIrregularFile without touching the target.
 	if runtime.GOOS != "windows" {
 		realFile := filepath.Join(dir, "real.txt")
 		linkFile := filepath.Join(dir, "link.txt")
 		_ = os.WriteFile(realFile, origData, 0o644)
 		if err := os.Symlink(realFile, linkFile); err == nil {
-			if _, err := EncryptFile(t.Context(), linkFile, keyCred, FileOptions{
-				HasCustomExt: true,
-				Extension:    "",
-				Overwrite:    true,
-				RemoveSource: true,
-			}); err != nil {
-				t.Fatalf("symlink EncryptFile: %v", err)
+			if _, err := EncryptFile(t.Context(), linkFile, keyCred, FileOptions{Overwrite: true}); !errors.Is(err, ErrIrregularFile) {
+				t.Fatalf("symlink EncryptFile: got %v, want ErrIrregularFile", err)
 			}
-			if _, err := os.Stat(linkFile); err != nil {
-				t.Fatalf("symlink output deleted: %v", err)
+			if _, err := DecryptFile(t.Context(), linkFile, keyCred, FileOptions{HasCustomExt: true, Extension: "", Overwrite: true}); !errors.Is(err, ErrIrregularFile) {
+				t.Fatalf("symlink DecryptFile: got %v, want ErrIrregularFile", err)
+			}
+			if still, _ := os.ReadFile(realFile); !bytes.Equal(still, origData) {
+				t.Fatalf("symlink target was mutated")
 			}
 		}
 	}
