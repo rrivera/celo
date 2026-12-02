@@ -17,4 +17,9 @@
 //     the output file is technically encrypted, the key is stored alongside it,
 //     making it fairly easy for a third party to decrypt. Prefer encryption if
 //     the intention is full confidentiality.
+//
+// For large files, obfuscation only scrambles the start, the end, and small
+// slices throughout the middle so it finishes almost immediately without
+// rewriting the entire file. If you want extra control, obfuscation can also
+// require a passphrase or keyfile instead of storing the key inside the file.
 package celo

@@ -1,10 +1,16 @@
 # Binaries for programs and plugins
+/celo
+/celo-menu
 *.exe
 *.exe~
 *.dll
 *.so
 *.dylib
 /dist
+
+# Keyfiles and temporary files
+*.key
+.celo-tmp-*
 
 # Test binary, build with `go test -c`
 *.test
@@ -27,4 +33,4 @@
 
 # System Files
 .DS_Store
-Thumbs.db%
+Thumbs.db

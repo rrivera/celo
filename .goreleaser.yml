@@ -6,8 +6,11 @@ builds:
     binary: celo
     env:
       - CGO_ENABLED=0
+    flags:
+      - -trimpath
     ldflags:
       - -s -w -X main.version={{.Version}}
+    mod_timestamp: "{{ .CommitTimestamp }}"
     goos:
       - linux
       - windows
@@ -21,8 +24,11 @@ builds:
     binary: celo-menu
     env:
       - CGO_ENABLED=0
+    flags:
+      - -trimpath
     ldflags:
-      - -s -w -H=windowsgui
+      - -s -w -H=windowsgui -X main.version={{.Version}}
+    mod_timestamp: "{{ .CommitTimestamp }}"
     goos:
       - windows
     goarch:
@@ -40,3 +46,7 @@ archives:
       - goos: windows
         formats:
           - zip
+
+checksum:
+  name_template: "checksums.txt"
+  algorithm: sha256

@@ -72,6 +72,25 @@ celo o -key ~/.celo.key movie.mp4
 celo u movie.mp4.celob
 ```
 
+> **Good to know:** `obfuscate` stays keyless by default even when `CELO_KEY_FILE` is set—pass `-key`, `-phrase`, or `-phrase-env` explicitly if you want keyed obfuscation. Passing `-rm-source` performs a standard file delete after a successful write (it does not securely wipe underlying SSD blocks or backups).
+
+### Common Flags
+
+| Flag | Commands | Purpose |
+|---|---|---|
+| `-key <path>` | `e`, `d`, `o`, `u` | Use a specific keyfile |
+| `-phrase` | `e`, `d`, `o`, `u` | Prompt for a passphrase (overrides `CELO_KEY_FILE`) |
+| `-phrase-env <var>` | `e`, `d`, `o`, `u` | Read passphrase from an environment variable |
+| `-nc` | `e`, `o` | Skip passphrase confirmation prompt |
+| `-ow` | `e`, `d`, `o`, `u`, `k` | Overwrite an existing output file |
+| `-rm-source` | `e`, `d` | Delete the source file after a successful write |
+| `-ext <ext>` | `e`, `d`, `o`, `u` | Custom extension (`-ext ""` edits in-place) |
+| `-exclude <glob>` | `e`, `d`, `o`, `u` | Skip matching filenames |
+| `-o <path>` | `keygen` (`k`) | Output path for the new keyfile (default `celo.key`) |
+| `-bin <path>` | `install-menu` | Explicit path to `celo-menu.exe` |
+
+Run `celo <command> -h` or `celo version` (`v`) for details.
+
 ### Right-Click Context Menu (Windows)
 
 Place `celo-menu.exe` next to `celo.exe` (or on your `PATH`), then run:

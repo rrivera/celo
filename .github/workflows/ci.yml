@@ -7,15 +7,18 @@ on:
     branches: [master]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   verify:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: go.mod
 
@@ -29,44 +32,66 @@ jobs:
             exit 1
           fi
 
-      - name: Run go vet
-        run: go vet ./...
+      - name: Run go vet (Linux, Windows, macOS)
+        run: |
+          go vet ./...
+          GOOS=windows GOARCH=amd64 go vet ./...
+          GOOS=darwin GOARCH=arm64 go vet ./...
 
       - name: Run unit tests
         run: go test -race -count=1 ./...
 
       - name: Verify root package dependency isolation
         run: |
-          if go list -deps . | grep -qE 'desktop|zenity|go-winio|golang\.org/x/term'; then
-            echo "Root celo package must not transitively depend on desktop/UI packages"
-            go list -deps . | grep -E 'desktop|zenity|go-winio|golang\.org/x/term'
-            exit 1
-          fi
+          for goos in linux windows darwin; do
+            if GOOS=$goos go list -deps . | grep -qE 'desktop|zenity|go-winio|golang\.org/x/term'; then
+              echo "Root celo package must not transitively depend on desktop/UI packages on $goos"
+              GOOS=$goos go list -deps . | grep -E 'desktop|zenity|go-winio|golang\.org/x/term'
+              exit 1
+            fi
+          done
 
       - name: Cross-compile binaries
         run: |
           for target in linux/amd64 linux/arm64 windows/amd64 windows/arm64 darwin/amd64 darwin/arm64; do
-            GOOS=${target%/*} GOARCH=${target#*/} CGO_ENABLED=0 go build -o /dev/null ./cmd/celo
+            GOOS=${target%/*} GOARCH=${target#*/} CGO_ENABLED=0 go build -trimpath -o /dev/null ./cmd/celo
           done
           for target in windows/amd64 windows/arm64; do
-            GOOS=${target%/*} GOARCH=${target#*/} CGO_ENABLED=0 go build -ldflags="-H=windowsgui" -o /dev/null ./cmd/celo-menu
+            GOOS=${target%/*} GOARCH=${target#*/} CGO_ENABLED=0 go build -trimpath -ldflags="-H=windowsgui" -o /dev/null ./cmd/celo-menu
           done
 
   test-windows:
     runs-on: windows-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: go.mod
+
+      - name: Run go vet (Windows)
+        run: go vet ./...
 
       - name: Run Windows tests
         run: go test -count=1 ./...
 
       - name: Build Windows binaries
         run: |
-          go build -o celo.exe ./cmd/celo
-          go build -ldflags="-H=windowsgui" -o celo-menu.exe ./cmd/celo-menu
+          go build -trimpath -o celo.exe ./cmd/celo
+          go build -trimpath -ldflags="-H=windowsgui" -o celo-menu.exe ./cmd/celo-menu
+
+  test-macos:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+
+      - name: Run macOS tests
+        run: go test -race -count=1 ./...
