@@ -106,4 +106,16 @@ origPath, err := celo.UnobfuscateFile(ctx, obfPath, celo.Keyless(), celo.Obfusca
 
 ---
 
+## Development & Verification
+
+```bash
+# Format all Go files
+make fmt        # or: gofmt -w -s .
+
+# Run full verification (gofmt check, go vet, race tests, dependency check, cross-builds)
+make verify
+```
+
+---
+
 MIT License — © Celo authors

@@ -1,0 +1,72 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Check formatting (gofmt)
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "The following Go files are not formatted with gofmt:"
+            echo "$unformatted"
+            gofmt -d .
+            exit 1
+          fi
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run unit tests
+        run: go test -race -count=1 ./...
+
+      - name: Verify root package dependency isolation
+        run: |
+          if go list -deps . | grep -qE 'desktop|zenity|go-winio|golang\.org/x/term'; then
+            echo "Root celo package must not transitively depend on desktop/UI packages"
+            go list -deps . | grep -E 'desktop|zenity|go-winio|golang\.org/x/term'
+            exit 1
+          fi
+
+      - name: Cross-compile binaries
+        run: |
+          for target in linux/amd64 linux/arm64 windows/amd64 windows/arm64 darwin/amd64 darwin/arm64; do
+            GOOS=${target%/*} GOARCH=${target#*/} CGO_ENABLED=0 go build -o /dev/null ./cmd/celo
+          done
+          for target in windows/amd64 windows/arm64; do
+            GOOS=${target%/*} GOARCH=${target#*/} CGO_ENABLED=0 go build -ldflags="-H=windowsgui" -o /dev/null ./cmd/celo-menu
+          done
+
+  test-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Run Windows tests
+        run: go test -count=1 ./...
+
+      - name: Build Windows binaries
+        run: |
+          go build -o celo.exe ./cmd/celo
+          go build -ldflags="-H=windowsgui" -o celo-menu.exe ./cmd/celo-menu
