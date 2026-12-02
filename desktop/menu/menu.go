@@ -32,12 +32,9 @@ func DefaultActions() []ActionSpec {
 	}
 }
 
-// Options configures Install and Uninstall. Empty fields default to the current user's environment.
+// Options configures Install and Uninstall.
 type Options struct {
 	MenuBinaryPath string
-	XDGDataHome    string
-	XDGConfigHome  string
-	LookPath       func(string) (string, error)
 }
 
 // InstallReport lists the file managers or OS registries updated by Install or Uninstall.

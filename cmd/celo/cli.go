@@ -25,8 +25,8 @@ Commands:
   obfuscate, o     Fast in-place sparse obfuscation for large files (.celob)
   unobfuscate, u   Reverse in-place obfuscation
   keygen, k        Generate a portable 32-byte keyfile
-  install-menu     Install OS right-click context menu
-  uninstall-menu   Remove OS right-click context menu
+  install-menu     Install right-click context menu (Windows)
+  uninstall-menu   Remove right-click context menu (Windows)
   version, v       Show version information
 
 Run "celo <command> -h" for command-specific flags.

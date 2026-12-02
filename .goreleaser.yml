@@ -22,9 +22,8 @@ builds:
     env:
       - CGO_ENABLED=0
     ldflags:
-      - -s -w{{- if eq .Os "windows" }} -H=windowsgui{{- end }}
+      - -s -w -H=windowsgui
     goos:
-      - linux
       - windows
     goarch:
       - amd64
