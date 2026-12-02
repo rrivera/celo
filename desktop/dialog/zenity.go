@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 
 	"github.com/ncruces/zenity"
@@ -31,6 +32,20 @@ func mapZenityErr(err error) error {
 	return err
 }
 
+// sanitizeProgressText strips line breaks and NUL bytes so filenames cannot
+// inject commands into Unix zenity --progress stdin streams.
+func sanitizeProgressText(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r == '\r' || r == '\n' || r == '\x00' {
+			return ' '
+		}
+		return r
+	}, s)
+}
+
+// Password prompts for a hidden passphrase. Note that ncruces/zenity returns an
+// immutable Go string, so callers wiping the returned byte slice still cannot
+// zero the upstream string allocation until garbage collection.
 func (z *zenityPrompter) Password(title, prompt string) ([]byte, error) {
 	pw, err := zenity.Entry(prompt, zenity.Title(title), zenity.HideText())
 	if err != nil {
@@ -40,12 +55,14 @@ func (z *zenityPrompter) Password(title, prompt string) ([]byte, error) {
 }
 
 func (z *zenityPrompter) ConfirmPassword(title, prompt string) ([]byte, error) {
+	var lastErr error
 	for range 3 {
 		first, err := z.Password(title, prompt)
 		if err != nil {
 			return nil, err
 		}
 		if len(first) == 0 {
+			lastErr = errors.New("empty passphrase is not allowed")
 			_ = z.NotifyError(title, "Empty passphrase is not allowed.")
 			continue
 		}
@@ -60,7 +77,11 @@ func (z *zenityPrompter) ConfirmPassword(title, prompt string) ([]byte, error) {
 		}
 		clear(first)
 		clear(second)
+		lastErr = errors.New("passphrases did not match")
 		_ = z.NotifyError(title, "Passphrases do not match. Please try again.")
+	}
+	if lastErr != nil {
+		return nil, lastErr
 	}
 	return nil, errors.New("passphrases did not match")
 }
@@ -114,9 +135,13 @@ func (z *zenityPrompter) ConfirmOverwrite(path string) (bool, error) {
 // zenityProgressHandle wraps a zenity.ProgressDialog with idempotent Close
 // semantics and cancels the associated context when dismissed.
 type zenityProgressHandle struct {
-	dlg       zenity.ProgressDialog
-	cancel    context.CancelFunc
-	closeOnce sync.Once
+	// dlg is the underlying zenity progress dialog handle.
+	dlg zenity.ProgressDialog
+	// cancel cancels the context tied to this progress dialog.
+	cancel context.CancelFunc
+	// closeDlg memoizes a single synchronized call to dlg.Close across Close and
+	// the context watcher goroutine.
+	closeDlg func() error
 }
 
 func (h *zenityProgressHandle) SetPercent(pct int) error {
@@ -125,16 +150,12 @@ func (h *zenityProgressHandle) SetPercent(pct int) error {
 }
 
 func (h *zenityProgressHandle) SetText(text string) error {
-	return mapZenityErr(h.dlg.Text(text))
+	return mapZenityErr(h.dlg.Text(sanitizeProgressText(text)))
 }
 
 func (h *zenityProgressHandle) Close() error {
-	var err error
-	h.closeOnce.Do(func() {
-		h.cancel()
-		err = h.dlg.Close()
-	})
-	return err
+	h.cancel()
+	return h.closeDlg()
 }
 
 func (z *zenityPrompter) StartProgress(parent context.Context, title, text string) (context.Context, ProgressHandle, context.CancelFunc, error) {
@@ -145,23 +166,26 @@ func (z *zenityPrompter) StartProgress(parent context.Context, title, text strin
 	if err != nil {
 		return nil, nil, nil, mapZenityErr(err)
 	}
-	_ = dlg.Text(text)
+	_ = dlg.Text(sanitizeProgressText(text))
 
 	ctx, cancel := context.WithCancel(parent)
+	closeDlg := sync.OnceValue(dlg.Close)
+
 	// Bridge UI Cancel clicks and parent context cancellation in both directions
-	// without leaking the watcher goroutine when Close() is called.
+	// without leaking the watcher goroutine or double-closing dlg.
 	go func() {
 		select {
 		case <-dlg.Done():
 			cancel()
 		case <-ctx.Done():
-			_ = dlg.Close()
+			_ = closeDlg()
 		}
 	}()
 
 	handle := &zenityProgressHandle{
-		dlg:    dlg,
-		cancel: cancel,
+		dlg:      dlg,
+		cancel:   cancel,
+		closeDlg: closeDlg,
 	}
 	return ctx, handle, cancel, nil
 }

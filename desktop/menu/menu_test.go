@@ -2,7 +2,9 @@ package menu
 
 import (
 	"errors"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
@@ -15,9 +17,31 @@ func TestDefaultActionsAndWindowsCommandFormatting(t *testing.T) {
 	}
 
 	got := FormatWindowsCommand(`C:\Program Files\Celo\celo-menu.exe`, []string{"encrypt", "-rm-source"})
-	want := `"C:\Program Files\Celo\celo-menu.exe" encrypt -rm-source "%1"`
+	want := `"C:\Program Files\Celo\celo-menu.exe" encrypt -rm-source -- "%1"`
 	if got != want {
 		t.Fatalf("FormatWindowsCommand:\ngot  %s\nwant %s", got, want)
+	}
+}
+
+func TestValidateMenuBinaryPath(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "celo-menu.exe")
+	if err := os.WriteFile(bin, []byte("stub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := ValidateMenuBinaryPath(bin)
+	if err != nil {
+		t.Fatalf("ValidateMenuBinaryPath valid: %v", err)
+	}
+	if !filepath.IsAbs(got) {
+		t.Fatalf("expected absolute path, got %q", got)
+	}
+
+	for _, bad := range []string{"", filepath.Join(dir, "missing.exe"), dir, bin + `"bad`, bin + "\n"} {
+		if _, err := ValidateMenuBinaryPath(bad); err == nil {
+			t.Fatalf("ValidateMenuBinaryPath(%q) expected error, got nil", bad)
+		}
 	}
 }
 

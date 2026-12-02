@@ -5,19 +5,24 @@ package main
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/signal"
+	"syscall"
 
 	"github.com/rrivera/celo/desktop/dialog"
 )
 
+// version is overridden at build time via -ldflags "-X main.version=...".
+var version = "dev"
+
 func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	ui := dialog.NewZenityPrompter()
 	if err := RunMenuAction(ctx, os.Args[1:], ui); err != nil {
-		if !isCanceled(err) {
+		if !isCanceled(err) && !errors.Is(err, errAlreadyNotified) {
 			_ = ui.NotifyError("Celo", err.Error())
 		}
 		os.Exit(1)

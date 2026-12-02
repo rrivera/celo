@@ -14,15 +14,34 @@ import (
 	"github.com/rrivera/celo/internal/fileio"
 )
 
-// isCanceled reports whether err represents a user-initiated dialog or context cancellation.
+const maxPopupErrors = 10
+
+// errAlreadyNotified signals to main that a batch error dialog was already
+// displayed so main exits non-zero without showing a duplicate popup.
+var errAlreadyNotified = errors.New("batch completed with errors")
+
 func isCanceled(err error) bool {
 	return errors.Is(err, dialog.ErrCanceled) || errors.Is(err, context.Canceled)
+}
+
+// formatPopupErrors joins up to maxPopupErrors lines for a modal error dialog
+// so large batches do not overflow the screen.
+func formatPopupErrors(errs []string) string {
+	if len(errs) <= maxPopupErrors {
+		return strings.Join(errs, "\n")
+	}
+	shown := append([]string(nil), errs[:maxPopupErrors]...)
+	shown = append(shown, fmt.Sprintf("...and %d more error(s)", len(errs)-maxPopupErrors))
+	return strings.Join(shown, "\n")
 }
 
 // RunMenuAction executes a right-click context menu action using native dialogs.
 // User cancellations (dialog.ErrCanceled / context.Canceled) abort cleanly and
 // return nil without displaying an error popup.
 func RunMenuAction(ctx context.Context, args []string, ui dialog.Prompter) error {
+	if len(args) == 1 && (args[0] == "version" || args[0] == "-version") {
+		return ui.NotifyInfo("Celo", "celo-menu "+version)
+	}
 	if len(args) < 2 {
 		return errors.New("usage: celo-menu <encrypt|decrypt|obfuscate|unobfuscate> [-rm-source] <file...>")
 	}
@@ -69,7 +88,7 @@ func RunMenuAction(ctx context.Context, args []string, ui dialog.Prompter) error
 // checkOverwriteInteractive checks whether dst already exists and, if so, asks
 // the user via ui.ConfirmOverwrite whether to overwrite or skip the file.
 func checkOverwriteInteractive(src, dst string, ui dialog.Prompter) (proceed bool, overwrite bool, err error) {
-	if fileio.SamePathOrFile(src, dst) {
+	if filepath.Clean(src) == filepath.Clean(dst) {
 		return true, true, nil
 	}
 	if _, statErr := os.Lstat(dst); statErr != nil {
@@ -89,7 +108,7 @@ func checkOverwriteInteractive(src, dst string, ui dialog.Prompter) (proceed boo
 func totalFileSizes(paths []string) int64 {
 	var total int64
 	for _, p := range paths {
-		if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
+		if fi, err := os.Lstat(p); err == nil && fi.Mode().IsRegular() {
 			total += fi.Size()
 		}
 	}
@@ -155,15 +174,16 @@ func menuEncrypt(ctx context.Context, files []string, removeSource bool, ui dial
 		skipped   int
 		errs      []string
 		baseBytes int64
+		lastPct   = -1
 	)
 
 	for _, f := range files {
 		if progCtx.Err() != nil {
 			return nil
 		}
-		fi, _ := os.Stat(f)
+		fi, _ := os.Lstat(f)
 		var fSize int64
-		if fi != nil {
+		if fi != nil && fi.Mode().IsRegular() {
 			fSize = fi.Size()
 		}
 
@@ -190,7 +210,10 @@ func menuEncrypt(ctx context.Context, files []string, removeSource bool, ui dial
 			OnProgress: func(processed, _ int64) {
 				if totalBytes > 0 {
 					pct := int(((baseBytes + processed) * 100) / totalBytes)
-					_ = prog.SetPercent(pct)
+					if pct != lastPct {
+						lastPct = pct
+						_ = prog.SetPercent(pct)
+					}
 				}
 			},
 		})
@@ -209,8 +232,8 @@ func menuEncrypt(ctx context.Context, files []string, removeSource bool, ui dial
 	_ = prog.Close()
 
 	if len(errs) > 0 {
-		_ = ui.NotifyError("Celo — Encrypt Errors", strings.Join(errs, "\n"))
-		return nil
+		_ = ui.NotifyError("Celo — Encrypt Errors", formatPopupErrors(errs))
+		return errAlreadyNotified
 	}
 	if completed > 0 {
 		_ = ui.NotifyInfo("Celo", fmt.Sprintf("Encrypted %d file(s) (%d skipped).", completed, skipped))
@@ -261,7 +284,8 @@ func menuDecrypt(ctx context.Context, files []string, removeSource bool, ui dial
 
 	if len(valid) == 0 {
 		if len(errs) > 0 {
-			_ = ui.NotifyError("Celo — Decrypt Errors", strings.Join(errs, "\n"))
+			_ = ui.NotifyError("Celo — Decrypt Errors", formatPopupErrors(errs))
+			return errAlreadyNotified
 		}
 		return nil
 	}
@@ -283,15 +307,16 @@ func menuDecrypt(ctx context.Context, files []string, removeSource bool, ui dial
 		completed int
 		skipped   int
 		baseBytes int64
+		lastPct   = -1
 	)
 
 	for _, f := range valid {
 		if progCtx.Err() != nil {
 			return nil
 		}
-		fi, _ := os.Stat(f)
+		fi, _ := os.Lstat(f)
 		var fSize int64
-		if fi != nil {
+		if fi != nil && fi.Mode().IsRegular() {
 			fSize = fi.Size()
 		}
 
@@ -318,7 +343,10 @@ func menuDecrypt(ctx context.Context, files []string, removeSource bool, ui dial
 			OnProgress: func(processed, _ int64) {
 				if totalBytes > 0 {
 					pct := int(((baseBytes + processed) * 100) / totalBytes)
-					_ = prog.SetPercent(pct)
+					if pct != lastPct {
+						lastPct = pct
+						_ = prog.SetPercent(pct)
+					}
 				}
 			},
 		})
@@ -337,8 +365,8 @@ func menuDecrypt(ctx context.Context, files []string, removeSource bool, ui dial
 	_ = prog.Close()
 
 	if len(errs) > 0 {
-		_ = ui.NotifyError("Celo — Decrypt Errors", strings.Join(errs, "\n"))
-		return nil
+		_ = ui.NotifyError("Celo — Decrypt Errors", formatPopupErrors(errs))
+		return errAlreadyNotified
 	}
 	if completed > 0 {
 		_ = ui.NotifyInfo("Celo", fmt.Sprintf("Decrypted %d file(s) (%d skipped).", completed, skipped))
@@ -355,6 +383,9 @@ func menuObfuscate(ctx context.Context, files []string, ui dialog.Prompter) erro
 		errs      []string
 	)
 	for _, f := range files {
+		if ctx.Err() != nil {
+			return nil
+		}
 		dst := fileio.OutputPathForAddExt(f, celo.DefaultObfuscateExt)
 		proceed, overwrite, err := checkOverwriteInteractive(f, dst, ui)
 		if err != nil {
@@ -369,14 +400,17 @@ func menuObfuscate(ctx context.Context, files []string, ui dialog.Prompter) erro
 			continue
 		}
 		if _, err := celo.ObfuscateFile(ctx, f, celo.Keyless(), celo.ObfuscateOptions{Overwrite: overwrite}); err != nil {
+			if isCanceled(err) {
+				return nil
+			}
 			errs = append(errs, fmt.Sprintf("%s: %v", filepath.Base(f), err))
 			continue
 		}
 		completed++
 	}
 	if len(errs) > 0 {
-		_ = ui.NotifyError("Celo — Obfuscate Errors", strings.Join(errs, "\n"))
-		return nil
+		_ = ui.NotifyError("Celo — Obfuscate Errors", formatPopupErrors(errs))
+		return errAlreadyNotified
 	}
 	if completed > 0 {
 		_ = ui.NotifyInfo("Celo", fmt.Sprintf("Obfuscated %d file(s) (%d skipped).", completed, skipped))
@@ -393,6 +427,9 @@ func menuUnobfuscate(ctx context.Context, files []string, ui dialog.Prompter) er
 	var errs []string
 
 	for _, f := range files {
+		if ctx.Err() != nil {
+			return nil
+		}
 		ftr, err := celo.PeekObfuscateFooter(f)
 		if err != nil {
 			errs = append(errs, fmt.Sprintf("%s: %v", filepath.Base(f), err))
@@ -430,6 +467,9 @@ func menuUnobfuscate(ctx context.Context, files []string, ui dialog.Prompter) er
 		skipped   int
 	)
 	for _, f := range valid {
+		if ctx.Err() != nil {
+			return nil
+		}
 		dst := fileio.OutputPathForStripExt(f, celo.DefaultObfuscateExt)
 		proceed, overwrite, err := checkOverwriteInteractive(f, dst, ui)
 		if err != nil {
@@ -444,14 +484,17 @@ func menuUnobfuscate(ctx context.Context, files []string, ui dialog.Prompter) er
 			continue
 		}
 		if _, err := celo.UnobfuscateFile(ctx, f, creds[modes[f]], celo.ObfuscateOptions{Overwrite: overwrite}); err != nil {
+			if isCanceled(err) {
+				return nil
+			}
 			errs = append(errs, fmt.Sprintf("%s: %v", filepath.Base(f), err))
 			continue
 		}
 		completed++
 	}
 	if len(errs) > 0 {
-		_ = ui.NotifyError("Celo — Unobfuscate Errors", strings.Join(errs, "\n"))
-		return nil
+		_ = ui.NotifyError("Celo — Unobfuscate Errors", formatPopupErrors(errs))
+		return errAlreadyNotified
 	}
 	if completed > 0 {
 		_ = ui.NotifyInfo("Celo", fmt.Sprintf("Unobfuscated %d file(s) (%d skipped).", completed, skipped))

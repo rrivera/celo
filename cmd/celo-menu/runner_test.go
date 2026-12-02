@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,16 +16,18 @@ import (
 )
 
 type mockProgress struct {
-	mu          sync.Mutex
-	maxPct      int
-	closed      bool
-	cancelAtPct int
-	cancelFn    context.CancelFunc
+	mu           sync.Mutex
+	maxPct       int
+	percentCalls int
+	closed       bool
+	cancelAtPct  int
+	cancelFn     context.CancelFunc
 }
 
 func (m *mockProgress) SetPercent(pct int) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.percentCalls++
 	if pct > m.maxPct {
 		m.maxPct = pct
 	}
@@ -201,7 +204,7 @@ func TestRunMenuActionWorkflowsAndCancel(t *testing.T) {
 		t.Fatalf("keyless unobfuscate should not prompt")
 	}
 
-	// 4. Review Focus #5: dialog cancellation does NOT call NotifyError and leaves no temp files.
+	// 4. Dialog cancellation does NOT call NotifyError and leaves no temp files.
 	uiCancelPw := &mockPrompter{method: dialog.MethodPassphrase, passwordErr: dialog.ErrCanceled}
 	if err := RunMenuAction(t.Context(), []string{"encrypt", f1}, uiCancelPw); err != nil {
 		t.Fatalf("password cancel should return nil cleanly, got %v", err)
@@ -227,5 +230,38 @@ func TestRunMenuActionWorkflowsAndCancel(t *testing.T) {
 		if strings.HasPrefix(e.Name(), ".celo-tmp-") {
 			t.Fatalf("leftover temp file after progress cancel: %s", e.Name())
 		}
+	}
+
+	// 5. Progress throttling: encrypting a 10 MiB file (160 chunks) invokes SetPercent <= 102 times.
+	multiChunk := filepath.Join(dir, "ten_mb.bin")
+	_ = os.WriteFile(multiChunk, make([]byte, 10<<20), 0o644)
+	uiThrottle := &mockPrompter{method: dialog.MethodKeyFile, keyFile: kf, overwriteResp: true}
+	if err := RunMenuAction(t.Context(), []string{"encrypt", multiChunk}, uiThrottle); err != nil {
+		t.Fatalf("encrypt 10MiB: %v", err)
+	}
+	if uiThrottle.lastProgress.percentCalls > 102 {
+		t.Fatalf("SetPercent called %d times on 10 MiB file, expected throttled <= 102", uiThrottle.lastProgress.percentCalls)
+	}
+
+	// 6. Batch errors display NotifyError once and return errAlreadyNotified so main exits 1.
+	bad := filepath.Join(dir, "plain.txt")
+	_ = os.WriteFile(bad, []byte("not encrypted"), 0o644)
+	uiErr := &mockPrompter{}
+	if err := RunMenuAction(t.Context(), []string{"decrypt", bad}, uiErr); !errors.Is(err, errAlreadyNotified) {
+		t.Fatalf("batch decrypt error = %v, want errAlreadyNotified", err)
+	}
+	if len(uiErr.errorMessages) != 1 {
+		t.Fatalf("expected 1 NotifyError popup, got %d", len(uiErr.errorMessages))
+	}
+
+	// 7. Canceled context in menuObfuscate / menuUnobfuscate exits cleanly without NotifyError.
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	uiObfCancel := &mockPrompter{}
+	if err := RunMenuAction(canceledCtx, []string{"obfuscate", f3}, uiObfCancel); err != nil {
+		t.Fatalf("canceled obfuscate = %v, want nil", err)
+	}
+	if len(uiObfCancel.errorMessages) != 0 {
+		t.Fatalf("canceled obfuscate should not call NotifyError, got %v", uiObfCancel.errorMessages)
 	}
 }

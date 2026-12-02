@@ -21,8 +21,16 @@ func TestMapZenityError(t *testing.T) {
 }
 
 func TestNewZenityPrompterImplementsPrompter(t *testing.T) {
-	var p Prompter = NewZenityPrompter()
+	p := NewZenityPrompter()
 	if p == nil {
 		t.Fatal("NewZenityPrompter returned nil")
+	}
+}
+
+func TestSanitizeProgressText(t *testing.T) {
+	got := sanitizeProgressText("Encrypting bad\n100\r\x00name.txt...")
+	want := "Encrypting bad 100  name.txt..."
+	if got != want {
+		t.Fatalf("sanitizeProgressText = %q, want %q", got, want)
 	}
 }

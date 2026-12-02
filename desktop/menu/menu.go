@@ -55,7 +55,8 @@ type InstallReport struct {
 }
 
 // FormatWindowsCommand builds a Windows Registry shell command line for the
-// compiled celo-menu.exe.
+// compiled celo-menu.exe, inserting "--" before "%1" so filenames beginning
+// with '-' are never parsed as flags.
 func FormatWindowsCommand(binPath string, args []string) string {
 	var b strings.Builder
 	b.WriteByte('"')
@@ -65,12 +66,38 @@ func FormatWindowsCommand(binPath string, args []string) string {
 		b.WriteByte(' ')
 		b.WriteString(a)
 	}
-	b.WriteString(` "%1"`)
+	b.WriteString(` -- "%1"`)
 	return b.String()
 }
 
+// ValidateMenuBinaryPath canonicalizes binPath to an absolute regular file path
+// and rejects quotes or control characters that could corrupt Registry command
+// strings.
+func ValidateMenuBinaryPath(binPath string) (string, error) {
+	if binPath == "" {
+		return "", errors.New("menu binary path must not be empty")
+	}
+	for _, r := range binPath {
+		if r == '"' || r < 0x20 || r == 0x7f {
+			return "", fmt.Errorf("menu binary path contains invalid character: %q", binPath)
+		}
+	}
+	abs, err := filepath.Abs(binPath)
+	if err != nil {
+		return "", fmt.Errorf("resolve absolute menu binary path: %w", err)
+	}
+	fi, err := os.Stat(abs)
+	if err != nil {
+		return "", fmt.Errorf("stat menu binary %q: %w", abs, err)
+	}
+	if !fi.Mode().IsRegular() {
+		return "", fmt.Errorf("menu binary %q is not a regular file", abs)
+	}
+	return abs, nil
+}
+
 // ResolveMenuBinaryPath locates the sibling celo-menu binary next to the
-// current executable, falling back to $PATH.
+// current executable, falling back to $PATH, and validates the resolved path.
 func ResolveMenuBinaryPath() (string, error) {
 	binName := "celo-menu"
 	if runtime.GOOS == "windows" {
@@ -79,12 +106,12 @@ func ResolveMenuBinaryPath() (string, error) {
 
 	if exe, err := os.Executable(); err == nil {
 		sibling := filepath.Join(filepath.Dir(exe), binName)
-		if fi, err := os.Stat(sibling); err == nil && !fi.IsDir() {
-			return sibling, nil
+		if validated, err := ValidateMenuBinaryPath(sibling); err == nil {
+			return validated, nil
 		}
 	}
 	if found, err := exec.LookPath(binName); err == nil {
-		return found, nil
+		return ValidateMenuBinaryPath(found)
 	}
 	return "", fmt.Errorf("could not locate %s next to celo or on PATH (use -bin to specify it)", binName)
 }
