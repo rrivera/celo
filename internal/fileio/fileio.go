@@ -1,10 +1,11 @@
 // Package fileio provides cross-platform atomic file writes, Windows-safe
-// file replacement, extension helpers, and directory-excluding glob expansion.
+// file replacement, extension helpers, and literal-safe glob expansion.
 package fileio
 
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -12,8 +13,50 @@ import (
 	"strings"
 )
 
-// ErrIsDir indicates the target path is a directory rather than a regular file.
-var ErrIsDir = errors.New("path is a directory")
+var (
+	// ErrIsDir indicates the target path is a directory rather than a regular file.
+	ErrIsDir = errors.New("path is a directory")
+	// ErrIrregular indicates the target path is a symlink, FIFO, socket, or device node.
+	ErrIrregular = errors.New("path is not a regular file")
+	// ErrInvalidExt indicates an extension contains path separators, traversal, or control characters.
+	ErrInvalidExt = errors.New("invalid file extension")
+)
+
+// LstatRegular checks path without following symlinks and ensures it is a regular file.
+func LstatRegular(path string) (os.FileInfo, error) {
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if fi.IsDir() {
+		return nil, ErrIsDir
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, ErrIrregular
+	}
+	return fi, nil
+}
+
+// ValidateExtension verifies ext is either empty (explicit in-place mode) or a
+// clean filename suffix without path separators, traversal, or control characters.
+func ValidateExtension(ext string) error {
+	if ext == "" {
+		return nil
+	}
+	if strings.Contains(ext, "..") || strings.ContainsAny(ext, "/\\\x00") {
+		return ErrInvalidExt
+	}
+	trimmed := strings.TrimPrefix(ext, ".")
+	if trimmed == "" {
+		return ErrInvalidExt
+	}
+	for _, r := range trimmed {
+		if r < 0x20 || r == 0x7f {
+			return ErrInvalidExt
+		}
+	}
+	return nil
+}
 
 // SamePathOrFile reports whether a and b refer to the same file on disk or
 // normalize to the same cleaned path.
@@ -29,15 +72,19 @@ func SamePathOrFile(a, b string) bool {
 	return false
 }
 
-// ReplaceFile renames srcPath to dstPath, enforcing directory and overwrite
-// guards. Both paths must have all open file handles closed before calling ReplaceFile.
+// ReplaceFile renames srcPath to dstPath, enforcing directory, irregular-target,
+// and non-overwriting guards. Both paths must have all open file handles closed
+// before calling ReplaceFile.
 func ReplaceFile(srcPath, dstPath string, overwrite bool) error {
-	if SamePathOrFile(srcPath, dstPath) {
+	if filepath.Clean(srcPath) == filepath.Clean(dstPath) {
 		return nil
 	}
 	if fi, err := os.Lstat(dstPath); err == nil {
 		if fi.IsDir() {
 			return ErrIsDir
+		}
+		if !fi.Mode().IsRegular() {
+			return ErrIrregular
 		}
 		if !overwrite {
 			return os.ErrExist
@@ -45,13 +92,16 @@ func ReplaceFile(srcPath, dstPath string, overwrite bool) error {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+	if !overwrite {
+		return replaceNoOverwrite(srcPath, dstPath)
+	}
 	return os.Rename(srcPath, dstPath)
 }
 
-// AtomicWrite streams output from writeFn into a temporary file in dst's
-// directory, syncs and closes it, and renames it to dst. On any error or
-// context cancellation, the temp file is removed and any pre-existing dst is
-// untouched.
+// AtomicWrite streams output from writeFn into a 0600 temporary file in dst's
+// directory, applies final permissions only after writeFn succeeds, syncs and
+// closes it, and moves it to dst. On any error, panic, or context cancellation,
+// the temp file is closed and removed while any pre-existing dst is untouched.
 func AtomicWrite(ctx context.Context, dst string, perm os.FileMode, overwrite bool, writeFn func(w io.Writer) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -60,6 +110,9 @@ func AtomicWrite(ctx context.Context, dst string, perm os.FileMode, overwrite bo
 	if fi, err := os.Lstat(dst); err == nil {
 		if fi.IsDir() {
 			return ErrIsDir
+		}
+		if !fi.Mode().IsRegular() {
+			return ErrIrregular
 		}
 		if !overwrite {
 			return os.ErrExist
@@ -74,16 +127,16 @@ func AtomicWrite(ctx context.Context, dst string, perm os.FileMode, overwrite bo
 		return err
 	}
 	tmpName := tmp.Name()
+	closed := false
 	cleanup := true
 	defer func() {
+		if !closed {
+			_ = tmp.Close()
+		}
 		if cleanup {
 			_ = os.Remove(tmpName)
 		}
 	}()
-
-	if runtime.GOOS != "windows" && perm != 0 {
-		_ = tmp.Chmod(perm)
-	}
 
 	writeErr := writeFn(tmp)
 	if ctxErr := ctx.Err(); writeErr == nil && ctxErr != nil {
@@ -91,11 +144,21 @@ func AtomicWrite(ctx context.Context, dst string, perm os.FileMode, overwrite bo
 	}
 	if writeErr != nil {
 		_ = tmp.Close()
+		closed = true
 		return writeErr
+	}
+
+	if runtime.GOOS != "windows" && perm != 0 {
+		if err := tmp.Chmod(perm); err != nil {
+			_ = tmp.Close()
+			closed = true
+			return err
+		}
 	}
 
 	syncErr := tmp.Sync()
 	closeErr := tmp.Close()
+	closed = true
 	if err := errors.Join(syncErr, closeErr); err != nil {
 		return err
 	}
@@ -137,38 +200,131 @@ func OutputPathForStripExt(src, ext string) string {
 	return filepath.Join(dir, trimmed)
 }
 
-// GlobFiles expands patterns, filters out directories (even when exclude is
-// empty), excludes paths matching exclude, and deduplicates results while
-// preserving order.
+// canonicalKey returns an absolute, OS-appropriate deduplication key for p.
+func canonicalKey(p string) string {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		abs = filepath.Clean(p)
+	}
+	if runtime.GOOS == "windows" {
+		return strings.ToLower(abs)
+	}
+	return abs
+}
+
+// ResolveInputs resolves CLI file arguments and glob patterns into deduplicated
+// regular file paths. Arguments that exist literally on disk (including names
+// containing '[' or ']') are handled as literal paths rather than glob patterns,
+// and missing or invalid literal paths are reported in errs instead of silently
+// matching zero files.
+func ResolveInputs(patterns []string, exclude string) ([]string, []error) {
+	seen := make(map[string]struct{})
+	var (
+		out  []string
+		errs []error
+	)
+
+	addIfValid := func(path string) {
+		if exclude != "" {
+			excluded, err := matchExclude(exclude, path)
+			if err != nil {
+				errs = append(errs, err)
+				return
+			}
+			if excluded {
+				return
+			}
+		}
+		key := canonicalKey(path)
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		out = append(out, path)
+	}
+
+	for _, pattern := range patterns {
+		if fi, err := os.Lstat(pattern); err == nil {
+			if fi.IsDir() {
+				errs = append(errs, fmt.Errorf("%s: %w", pattern, ErrIsDir))
+				continue
+			}
+			if !fi.Mode().IsRegular() {
+				errs = append(errs, fmt.Errorf("%s: %w", pattern, ErrIrregular))
+				continue
+			}
+			addIfValid(pattern)
+			continue
+		} else if !strings.ContainsAny(pattern, "*?[") {
+			errs = append(errs, err)
+			continue
+		}
+
+		matches, err := filepath.Glob(pattern)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		for _, m := range matches {
+			fi, err := os.Lstat(m)
+			if err != nil || fi.IsDir() || !fi.Mode().IsRegular() {
+				continue
+			}
+			addIfValid(m)
+		}
+	}
+	return out, errs
+}
+
+// GlobFiles expands patterns, filters out directories and irregular files,
+// excludes paths matching exclude, and deduplicates results while preserving
+// order. Existing literal paths (such as names with brackets) are matched
+// directly before falling back to filepath.Glob.
 func GlobFiles(patterns []string, exclude string) ([]string, error) {
 	seen := make(map[string]struct{})
 	var out []string
 
+	addIfIncluded := func(path string) error {
+		if exclude != "" {
+			excluded, err := matchExclude(exclude, path)
+			if err != nil {
+				return err
+			}
+			if excluded {
+				return nil
+			}
+		}
+		key := canonicalKey(path)
+		if _, ok := seen[key]; ok {
+			return nil
+		}
+		seen[key] = struct{}{}
+		out = append(out, path)
+		return nil
+	}
+
 	for _, pattern := range patterns {
+		if fi, err := os.Lstat(pattern); err == nil {
+			if fi.IsDir() || !fi.Mode().IsRegular() {
+				continue
+			}
+			if err := addIfIncluded(pattern); err != nil {
+				return nil, err
+			}
+			continue
+		}
 		matches, err := filepath.Glob(pattern)
 		if err != nil {
 			return nil, err
 		}
 		for _, m := range matches {
-			fi, err := os.Stat(m)
-			if err != nil || fi.IsDir() {
+			fi, err := os.Lstat(m)
+			if err != nil || fi.IsDir() || !fi.Mode().IsRegular() {
 				continue
 			}
-			if exclude != "" {
-				excluded, err := matchExclude(exclude, m)
-				if err != nil {
-					return nil, err
-				}
-				if excluded {
-					continue
-				}
+			if err := addIfIncluded(m); err != nil {
+				return nil, err
 			}
-			clean := filepath.Clean(m)
-			if _, ok := seen[clean]; ok {
-				continue
-			}
-			seen[clean] = struct{}{}
-			out = append(out, m)
 		}
 	}
 	return out, nil
