@@ -1,89 +1,110 @@
-# Celo [![GitHub tag](https://img.shields.io/github/tag/rrivera/celo.svg)](https://github.com/rrivera/celo/tree/master)
+# Celo
 
-Celo is a CLI tool to encrypt files from an user-defined secret phrase.
-
-Celo encrypts files using **AES GCM** block cipher that provides both privacy and integrity checks.
-The Nonce used by the cipher is re-generated for **every** encryption, meaning that no nonce is reused.
+Celo is a cross-platform Go library and CLI for **streaming authenticated file encryption** (`.celo`) and **sub-second in-place sparse obfuscation** (`.celob`) for large (>1 GB) files, with support for passphrases, portable saved keyfiles, and Linux/Windows right-click context menus.
 
 ---
 
-## Key Generation
-Celo uses **argon2** for key generation from a phrase with a random salt on every encryption.
-Even when the same phrase is used twice or more, a different key is generated.
+## Modes & Trade-Offs
 
-## Celo as library
-Even though Celo was originally designed to be a command line interface tool,
-it makes sense to distribute it as a library hoping it could help other projects with similar needs.
+| Mode | Default Ext | Algorithm | Memory / Speed | Best For |
+|---|---|---|---|---|
+| **Encrypt / Decrypt** | `.celo` | Chunked **AES-256-GCM** (64 KiB STREAM chunks, Argon2id or HKDF-SHA256, authenticated header) | Constant ~128 KiB RAM; disk-speed streaming | True confidentiality and tamper detection for any file size |
+| **Obfuscate / Unobfuscate** | `.celob` | In-place sparse **AES-256-CTR** (first 1 MiB + last 64 KiB + 4 KiB every 16 MiB) + 160-byte HMAC-authenticated footer | **Milliseconds** even on 10+ GB files; ~0 extra disk space | Quickly hiding large media/archives from OS thumbnails, previews, indexers, and casual browsing *(leaves interior gaps plaintext; not a substitute for full encryption)* |
 
-## WARNING!
-Celo is still in early development and it's not recommended to be used in production tasks **yet**.
+---
+
+## Installation
+
+Requires Go 1.27+ to build from source (`CGO_ENABLED=0`):
+
+```bash
+go build -o celo ./cmd/celo
+go build -o celo-menu ./cmd/celo-menu
+```
+
+On Windows, compile `celo-menu.exe` with the GUI subsystem flag so right-click actions never flash a console window:
+
+```powershell
+go build -o celo.exe ./cmd/celo
+go build -ldflags="-H=windowsgui" -o celo-menu.exe ./cmd/celo-menu
+```
+
+---
 
 ## CLI Usage
 
 ```bash
-$ celo [COMMAND] <FILE|PATTERN> [ARG...]
+celo <command> [flags] <file|glob...>
 ```
 
-You can get a detailed list o commands and arguments using the `--help` flag.
-```bash
-$ celo --help
-$ celo encrypt --help       # $ celo e --help
-$ celo decrypt --help       # $ celo d --help
-```
-
-
-## Encrypting a single file
+### Generate a Portable Keyfile
 
 ```bash
-$ celo book_draft.md
-
-> Enter Phrase:
-> Confirm Phrase:
-
-> 1 file(s) encrypted. (0 failed)
-> Encrypted Files:
->   book_draft.md.celo
+celo keygen -o ~/.celo.key
+export CELO_KEY_FILE=~/.celo.key
 ```
 
-The book_draft.md file will be encrypted resulting in a new file with the
-a similar name, suffixed with the .celo extension.
-
-## Decrypting a single file
+### Encrypt & Decrypt (`.celo`)
 
 ```bash
-$ celo d book_draft.md.celo
+# Passphrase (interactive prompt with confirmation)
+celo encrypt secret.pdf
+celo decrypt secret.pdf.celo
 
-> Enter Phrase:
+# Using an explicit keyfile (or CELO_KEY_FILE env var)
+celo e -key ~/.celo.key archive.tar.gz
+celo d -key ~/.celo.key archive.tar.gz.celo
 
-> 1 file(s) decrypted. (0 failed)
-> Decrypted Files:
->   book_draft.md
+# Override CELO_KEY_FILE with a passphrase
+celo e -phrase -rm-source notes.txt
 ```
 
-## Working with multiple files
-
-Celo accepts a list of files as well as Glob patterns in both `encryption` and `decryption`.
+### Fast In-Place Obfuscation (`.celob`)
 
 ```bash
-# Encrypt files with .txt extension.
-$ celo *.txt -rm-source # -rm-source flag removes the original files after successful encryption.
-# [...]
+# Keyless (default — embeds random key in authenticated footer for instant reversal)
+celo obfuscate movie.mp4
+celo unobfuscate movie.mp4.celob
 
-# Encrypt all files except files with .png extension.
-$ celo ./* -exclude="*.png" # $ celo "./*" -exclude="*.png" works too.
-# [...]
-
-# Decrypting multiple files with the .celo extension.
-$ celo d ./*.celo
-# [...]
+# Keyed obfuscation (requires matching phrase or keyfile; wrong key leaves file untouched)
+celo o -phrase movie.mp4
+celo o -key ~/.celo.key movie.mp4
+celo u movie.mp4.celob
 ```
 
-## Road map
-- [ ] Unit tests
-- [ ] Enhance file handling with buffers
-- [ ] Improve error messages
-- [ ] Packaging
+### Right-Click Context Menu (Linux & Windows)
+
+Place `celo-menu` (`celo-menu.exe` on Windows) next to `celo` or on your `PATH`, then run:
+
+```bash
+celo install-menu
+# To remove later:
+celo uninstall-menu
+```
+
+- **Linux**: Auto-detects and configures **Dolphin (KDE)**, **Nemo (Cinnamon)**, **Nautilus (GNOME scripts)**, and **Thunar (XFCE `uca.xml`)** under user directories (no root required).
+- **Windows**: Registers a per-user `Celo` submenu in `HKCU` (no admin required) with named-pipe multi-file batch coalescing, native overwrite confirmation, and cancellable progress dialogs.
 
 ---
-MIT - © 2018
 
+## Go Library Usage
+
+The root package `github.com/rrivera/celo` is pure Go stdlib + `golang.org/x/crypto/argon2` with zero UI or desktop dependencies:
+
+```go
+cred, err := celo.FromKeyFile("my.key") // or celo.FromPhrase([]byte("...")) / celo.Keyless()
+if err != nil {
+	log.Fatal(err)
+}
+defer cred.Wipe()
+
+encPath, err := celo.EncryptFile(ctx, "backup.tar", cred, celo.FileOptions{})
+decPath, err := celo.DecryptFile(ctx, encPath, cred, celo.FileOptions{Overwrite: true})
+
+obfPath, err := celo.ObfuscateFile(ctx, "movie.mp4", celo.Keyless(), celo.ObfuscateOptions{})
+origPath, err := celo.UnobfuscateFile(ctx, obfPath, celo.Keyless(), celo.ObfuscateOptions{})
+```
+
+---
+
+MIT License — © Celo authors
