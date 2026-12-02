@@ -2,6 +2,7 @@ package termutil
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"testing"
 )
@@ -48,4 +49,28 @@ func TestReadAndConfirmPhraseRetries(t *testing.T) {
 			t.Fatalf("got %v, want ErrPhraseMismatch", err)
 		}
 	})
+}
+
+func TestReadPhraseWipesPartialBytesOnErrorAndCanceledContext(t *testing.T) {
+	partial := []byte("partial-secret")
+	wantErr := errors.New("interrupted read")
+
+	var out bytes.Buffer
+	got, err := ReadPhrase(&out, "Enter:", func() ([]byte, error) {
+		return partial, wantErr
+	})
+	if !errors.Is(err, wantErr) || got != nil {
+		t.Fatalf("got (%v, %v), want (nil, %v)", got, err, wantErr)
+	}
+	for i, b := range partial {
+		if b != 0 {
+			t.Fatalf("partial byte[%d] = %d, want 0 (cleared)", i, b)
+		}
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := ContextPasswordReader(ctx)(); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled ContextPasswordReader: got %v, want context.Canceled", err)
+	}
 }

@@ -14,6 +14,8 @@ import (
 	"github.com/rrivera/celo/internal/termutil"
 )
 
+const exitInterrupted = 130
+
 const usageText = `celo - file encryption and fast in-place obfuscation
 
 Usage:
@@ -71,17 +73,20 @@ func Run(ctx context.Context, args []string, env func(string) string, stdout, st
 
 // normalizeFlagArgs moves flags that appear after positional file arguments to
 // the front so standard flag.FlagSet parses both "celo e -ow f" and "celo e f -ow".
+// Any "--" terminator is stripped and re-inserted cleanly between flags and
+// positional arguments so filenames starting with '-' are preserved without
+// leaking "--" into fs.Args().
 func normalizeFlagArgs(args []string, boolFlags map[string]bool) []string {
 	var flags, positional []string
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if a == "--" {
-			positional = append(positional, args[i:]...)
+			positional = append(positional, args[i+1:]...)
 			break
 		}
 		if strings.HasPrefix(a, "-") && a != "-" {
 			name := strings.TrimLeft(a, "-")
-			if eqIdx := strings.IndexByte(name, '='); eqIdx >= 0 {
+			if strings.Contains(name, "=") {
 				flags = append(flags, a)
 				continue
 			}
@@ -94,7 +99,14 @@ func normalizeFlagArgs(args []string, boolFlags map[string]bool) []string {
 			positional = append(positional, a)
 		}
 	}
-	return append(flags, positional...)
+	if len(positional) == 0 {
+		return flags
+	}
+	out := make([]string, 0, len(flags)+1+len(positional))
+	out = append(out, flags...)
+	out = append(out, "--")
+	out = append(out, positional...)
+	return out
 }
 
 // flagWasSet reports whether flag name was explicitly passed on the command line,
@@ -137,23 +149,37 @@ func runEncrypt(ctx context.Context, args []string, env func(string) string, std
 		}
 		return 2
 	}
+	if err := cf.validateExclusive(); err != nil {
+		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
+		return 2
+	}
+	if err := fileio.ValidateExtension(ext); err != nil {
+		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
+		return 2
+	}
 	if fs.NArg() == 0 {
 		_, _ = fmt.Fprintln(stderr, "error: at least one file or glob pattern is required")
 		return 2
 	}
 
-	files, err := fileio.GlobFiles(fs.Args(), exclude)
-	if err != nil {
+	files, inputErrs := fileio.ResolveInputs(fs.Args(), exclude)
+	failed := len(inputErrs)
+	for _, err := range inputErrs {
 		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
-		return 1
 	}
 	if len(files) == 0 {
+		if failed > 0 {
+			return 1
+		}
 		_, _ = fmt.Fprintln(stdout, "0 file(s) matched.")
 		return 0
 	}
 
-	cred, err := resolveEncryptCredential(cf, env, stdout, readPass)
+	cred, err := resolveEncryptCredential(cf, env, stderr, readPass)
 	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			return exitInterrupted
+		}
 		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
@@ -167,10 +193,17 @@ func runEncrypt(ctx context.Context, args []string, env func(string) string, std
 	}
 
 	var succeeded []string
-	var failed int
 	for _, f := range files {
+		if ctx.Err() != nil {
+			printInterruptedSummary(stdout, stderr, "encrypted", succeeded, failed)
+			return exitInterrupted
+		}
 		outPath, err := celo.EncryptFile(ctx, f, cred, opts)
 		if err != nil {
+			if errors.Is(err, context.Canceled) {
+				printInterruptedSummary(stdout, stderr, "encrypted", succeeded, failed)
+				return exitInterrupted
+			}
 			failed++
 			_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
 			continue
@@ -217,17 +250,24 @@ func runDecrypt(ctx context.Context, args []string, env func(string) string, std
 		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
 		return 2
 	}
+	if err := fileio.ValidateExtension(ext); err != nil {
+		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
+		return 2
+	}
 	if fs.NArg() == 0 {
 		_, _ = fmt.Fprintln(stderr, "error: at least one file or glob pattern is required")
 		return 2
 	}
 
-	files, err := fileio.GlobFiles(fs.Args(), exclude)
-	if err != nil {
+	files, inputErrs := fileio.ResolveInputs(fs.Args(), exclude)
+	failed := len(inputErrs)
+	for _, err := range inputErrs {
 		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
-		return 1
 	}
 	if len(files) == 0 {
+		if failed > 0 {
+			return 1
+		}
 		_, _ = fmt.Fprintln(stdout, "0 file(s) matched.")
 		return 0
 	}
@@ -235,9 +275,12 @@ func runDecrypt(ctx context.Context, args []string, env func(string) string, std
 	// Pre-scan headers so each detected KeyMode is resolved at most once.
 	modes := make(map[string]celo.KeyMode, len(files))
 	neededModes := make(map[celo.KeyMode]bool)
-	var failed int
 	var validFiles []string
 	for _, f := range files {
+		if ctx.Err() != nil {
+			printInterruptedSummary(stdout, stderr, "decrypted", nil, failed)
+			return exitInterrupted
+		}
 		hdr, err := celo.PeekEncryptHeader(f)
 		if err != nil {
 			failed++
@@ -250,6 +293,7 @@ func runDecrypt(ctx context.Context, args []string, env func(string) string, std
 	}
 
 	creds := make(map[celo.KeyMode]celo.Credential, len(neededModes))
+	credErrs := make(map[celo.KeyMode]error)
 	defer func() {
 		for k, c := range creds {
 			c.Wipe()
@@ -260,10 +304,19 @@ func runDecrypt(ctx context.Context, args []string, env func(string) string, std
 		if !neededModes[m] {
 			continue
 		}
-		c, err := resolveModeCredential(m, cf, env, stdout, readPass)
+		if ctx.Err() != nil {
+			printInterruptedSummary(stdout, stderr, "decrypted", nil, failed)
+			return exitInterrupted
+		}
+		c, err := resolveModeCredential(m, cf, env, stderr, readPass)
 		if err != nil {
+			if errors.Is(err, context.Canceled) {
+				printInterruptedSummary(stdout, stderr, "decrypted", nil, failed)
+				return exitInterrupted
+			}
+			credErrs[m] = err
 			_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
-			return 1
+			continue
 		}
 		creds[m] = c
 	}
@@ -277,8 +330,21 @@ func runDecrypt(ctx context.Context, args []string, env func(string) string, std
 
 	var succeeded []string
 	for _, f := range validFiles {
-		outPath, err := celo.DecryptFile(ctx, f, creds[modes[f]], opts)
+		if ctx.Err() != nil {
+			printInterruptedSummary(stdout, stderr, "decrypted", succeeded, failed)
+			return exitInterrupted
+		}
+		m := modes[f]
+		if credErrs[m] != nil {
+			failed++
+			continue
+		}
+		outPath, err := celo.DecryptFile(ctx, f, creds[m], opts)
 		if err != nil {
+			if errors.Is(err, context.Canceled) {
+				printInterruptedSummary(stdout, stderr, "decrypted", succeeded, failed)
+				return exitInterrupted
+			}
 			failed++
 			_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
 			continue
@@ -304,7 +370,7 @@ func runObfuscate(ctx context.Context, args []string, env func(string) string, s
 		ext       string
 		exclude   string
 	)
-	fs.StringVar(&cf.keyPath, "key", "", "Path to keyfile (enables keyed obfuscation)")
+	fs.StringVar(&cf.keyPath, "key", "", "Path to keyfile (enables keyed obfuscation; CELO_KEY_FILE is ignored by default)")
 	fs.BoolVar(&cf.phrase, "phrase", false, "Prompt for passphrase (enables keyed obfuscation)")
 	fs.StringVar(&cf.phraseEnv, "phrase-env", "", "Environment variable containing passphrase")
 	fs.BoolVar(&cf.noConfirm, "nc", false, "Skip passphrase confirmation")
@@ -319,23 +385,37 @@ func runObfuscate(ctx context.Context, args []string, env func(string) string, s
 		}
 		return 2
 	}
+	if err := cf.validateExclusive(); err != nil {
+		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
+		return 2
+	}
+	if err := fileio.ValidateExtension(ext); err != nil {
+		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
+		return 2
+	}
 	if fs.NArg() == 0 {
 		_, _ = fmt.Fprintln(stderr, "error: at least one file or glob pattern is required")
 		return 2
 	}
 
-	files, err := fileio.GlobFiles(fs.Args(), exclude)
-	if err != nil {
+	files, inputErrs := fileio.ResolveInputs(fs.Args(), exclude)
+	failed := len(inputErrs)
+	for _, err := range inputErrs {
 		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
-		return 1
 	}
 	if len(files) == 0 {
+		if failed > 0 {
+			return 1
+		}
 		_, _ = fmt.Fprintln(stdout, "0 file(s) matched.")
 		return 0
 	}
 
-	cred, err := resolveObfuscateCredential(cf, env, stdout, readPass)
+	cred, err := resolveObfuscateCredential(cf, env, stderr, readPass)
 	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			return exitInterrupted
+		}
 		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
@@ -348,10 +428,17 @@ func runObfuscate(ctx context.Context, args []string, env func(string) string, s
 	}
 
 	var succeeded []string
-	var failed int
 	for _, f := range files {
+		if ctx.Err() != nil {
+			printInterruptedSummary(stdout, stderr, "obfuscated", succeeded, failed)
+			return exitInterrupted
+		}
 		outPath, err := celo.ObfuscateFile(ctx, f, cred, opts)
 		if err != nil {
+			if errors.Is(err, context.Canceled) {
+				printInterruptedSummary(stdout, stderr, "obfuscated", succeeded, failed)
+				return exitInterrupted
+			}
 			failed++
 			_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
 			continue
@@ -396,26 +483,36 @@ func runUnobfuscate(ctx context.Context, args []string, env func(string) string,
 		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
 		return 2
 	}
+	if err := fileio.ValidateExtension(ext); err != nil {
+		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
+		return 2
+	}
 	if fs.NArg() == 0 {
 		_, _ = fmt.Fprintln(stderr, "error: at least one file or glob pattern is required")
 		return 2
 	}
 
-	files, err := fileio.GlobFiles(fs.Args(), exclude)
-	if err != nil {
+	files, inputErrs := fileio.ResolveInputs(fs.Args(), exclude)
+	failed := len(inputErrs)
+	for _, err := range inputErrs {
 		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
-		return 1
 	}
 	if len(files) == 0 {
+		if failed > 0 {
+			return 1
+		}
 		_, _ = fmt.Fprintln(stdout, "0 file(s) matched.")
 		return 0
 	}
 
 	modes := make(map[string]celo.KeyMode, len(files))
 	neededModes := make(map[celo.KeyMode]bool)
-	var failed int
 	var validFiles []string
 	for _, f := range files {
+		if ctx.Err() != nil {
+			printInterruptedSummary(stdout, stderr, "unobfuscated", nil, failed)
+			return exitInterrupted
+		}
 		ftr, err := celo.PeekObfuscateFooter(f)
 		if err != nil {
 			failed++
@@ -428,6 +525,7 @@ func runUnobfuscate(ctx context.Context, args []string, env func(string) string,
 	}
 
 	creds := make(map[celo.KeyMode]celo.Credential, len(neededModes))
+	credErrs := make(map[celo.KeyMode]error)
 	defer func() {
 		for k, c := range creds {
 			c.Wipe()
@@ -438,10 +536,19 @@ func runUnobfuscate(ctx context.Context, args []string, env func(string) string,
 		if !neededModes[m] {
 			continue
 		}
-		c, err := resolveModeCredential(m, cf, env, stdout, readPass)
+		if ctx.Err() != nil {
+			printInterruptedSummary(stdout, stderr, "unobfuscated", nil, failed)
+			return exitInterrupted
+		}
+		c, err := resolveModeCredential(m, cf, env, stderr, readPass)
 		if err != nil {
+			if errors.Is(err, context.Canceled) {
+				printInterruptedSummary(stdout, stderr, "unobfuscated", nil, failed)
+				return exitInterrupted
+			}
+			credErrs[m] = err
 			_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
-			return 1
+			continue
 		}
 		creds[m] = c
 	}
@@ -454,8 +561,21 @@ func runUnobfuscate(ctx context.Context, args []string, env func(string) string,
 
 	var succeeded []string
 	for _, f := range validFiles {
-		outPath, err := celo.UnobfuscateFile(ctx, f, creds[modes[f]], opts)
+		if ctx.Err() != nil {
+			printInterruptedSummary(stdout, stderr, "unobfuscated", succeeded, failed)
+			return exitInterrupted
+		}
+		m := modes[f]
+		if credErrs[m] != nil {
+			failed++
+			continue
+		}
+		outPath, err := celo.UnobfuscateFile(ctx, f, creds[m], opts)
 		if err != nil {
+			if errors.Is(err, context.Canceled) {
+				printInterruptedSummary(stdout, stderr, "unobfuscated", succeeded, failed)
+				return exitInterrupted
+			}
 			failed++
 			_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
 			continue
@@ -489,6 +609,10 @@ func runKeygen(args []string, stdout, stderr io.Writer) int {
 		}
 		return 2
 	}
+	if fs.NArg() > 0 {
+		_, _ = fmt.Fprintf(stderr, "error: unexpected argument %q (use -o to specify output path)\n", fs.Arg(0))
+		return 2
+	}
 	if err := celo.GenerateKeyFile(outPath, overwrite); err != nil {
 		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
@@ -505,10 +629,15 @@ func runInstallMenu(args []string, stdout, stderr io.Writer) int {
 	var binPath string
 	fs.StringVar(&binPath, "bin", "", "Path to celo-menu executable (auto-detected if empty)")
 
-	if err := fs.Parse(args); err != nil {
+	norm := normalizeFlagArgs(args, nil)
+	if err := fs.Parse(norm); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
+		return 2
+	}
+	if fs.NArg() > 0 {
+		_, _ = fmt.Fprintf(stderr, "error: unexpected argument %q (use -bin to specify celo-menu path)\n", fs.Arg(0))
 		return 2
 	}
 
@@ -529,10 +658,16 @@ func runInstallMenu(args []string, stdout, stderr io.Writer) int {
 func runUninstallMenu(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("uninstall-menu", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	if err := fs.Parse(args); err != nil {
+
+	norm := normalizeFlagArgs(args, nil)
+	if err := fs.Parse(norm); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
+		return 2
+	}
+	if fs.NArg() > 0 {
+		_, _ = fmt.Fprintf(stderr, "error: unexpected argument %q\n", fs.Arg(0))
 		return 2
 	}
 
@@ -556,4 +691,13 @@ func printSummary(w io.Writer, verb string, paths []string, failed int) {
 	for _, p := range paths {
 		_, _ = fmt.Fprintf(w, "  %s\n", p)
 	}
+}
+
+// printInterruptedSummary prints partial progress if any files finished before
+// cancellation and notes the interruption on stderr.
+func printInterruptedSummary(stdout, stderr io.Writer, verb string, paths []string, failed int) {
+	if len(paths) > 0 || failed > 0 {
+		printSummary(stdout, verb, paths, failed)
+	}
+	_, _ = fmt.Fprintln(stderr, "interrupted.")
 }

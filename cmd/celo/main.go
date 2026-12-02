@@ -7,6 +7,7 @@ import (
 	"context"
 	"os"
 	"os/signal"
+	"syscall"
 
 	"github.com/rrivera/celo/internal/termutil"
 )
@@ -15,9 +16,9 @@ import (
 var version = "dev"
 
 func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	code := Run(ctx, os.Args[1:], os.Getenv, os.Stdout, os.Stderr, termutil.DefaultPasswordReader())
+	code := Run(ctx, os.Args[1:], os.Getenv, os.Stdout, os.Stderr, termutil.ContextPasswordReader(ctx))
 	os.Exit(code)
 }
