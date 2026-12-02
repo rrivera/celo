@@ -13,16 +13,74 @@ import (
 	"time"
 )
 
-func TestCoalesceFilesConcurrentInvocations(t *testing.T) {
-	sockPath := filepath.Join(t.TempDir(), "coalesce.sock")
-	tr := PipeTransport{
-		Listen: func(_ string) (net.Listener, error) {
-			return net.Listen("unix", sockPath)
-		},
-		Dial: func(_ string, timeout time.Duration) (net.Conn, error) {
-			return net.DialTimeout("unix", sockPath, timeout)
-		},
+type testPipeHub struct {
+	mu           sync.Mutex
+	active       net.Listener
+	addr         string
+	listenedOnce sync.Once
+	listened     chan struct{}
+}
+
+func newTestPipeHub() *testPipeHub {
+	return &testPipeHub{listened: make(chan struct{})}
+}
+
+func (h *testPipeHub) transport() PipeTransport {
+	return PipeTransport{
+		Listen: h.listen,
+		Dial:   h.dial,
 	}
+}
+
+func (h *testPipeHub) listen(_ string) (net.Listener, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.active != nil {
+		return nil, os.ErrExist
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return nil, err
+	}
+	wrapped := &hubListener{Listener: ln, hub: h}
+	h.active = wrapped
+	h.addr = ln.Addr().String()
+	h.listenedOnce.Do(func() { close(h.listened) })
+	return wrapped, nil
+}
+
+func (h *testPipeHub) dial(_ string, timeout time.Duration) (net.Conn, error) {
+	h.mu.Lock()
+	active := h.active
+	addr := h.addr
+	h.mu.Unlock()
+	if active == nil {
+		return nil, os.ErrNotExist
+	}
+	return net.DialTimeout("tcp", addr, timeout)
+}
+
+type hubListener struct {
+	net.Listener
+	hub       *testPipeHub
+	closeOnce sync.Once
+}
+
+func (l *hubListener) Close() error {
+	var err error
+	l.closeOnce.Do(func() {
+		l.hub.mu.Lock()
+		if l.hub.active == l {
+			l.hub.active = nil
+		}
+		l.hub.mu.Unlock()
+		err = l.Listener.Close()
+	})
+	return err
+}
+
+func TestCoalesceFilesConcurrentInvocations(t *testing.T) {
+	tr := newTestPipeHub().transport()
 
 	// Launch 40 concurrent sibling invocations (>32 incoming channel capacity)
 	// to verify coalescing never deadlocks under burst load.
@@ -86,42 +144,44 @@ func TestCoalesceFilesValidationAndPermissionFailClosed(t *testing.T) {
 	}
 
 	// 2. Relative, empty, and newline-injected IPC paths are rejected by the primary.
-	sockPath := filepath.Join(t.TempDir(), "validate.sock")
-	tr := PipeTransport{
-		Listen: func(_ string) (net.Listener, error) {
-			return net.Listen("unix", sockPath)
-		},
-		Dial: func(_ string, timeout time.Duration) (net.Conn, error) {
-			return net.DialTimeout("unix", sockPath, timeout)
-		},
-	}
+	hub := newTestPipeHub()
+	tr := hub.transport()
 
 	primaryFile := filepath.Join(t.TempDir(), "primary.bin")
 	validSibling := filepath.Join(t.TempDir(), "sibling.bin")
 
-	doneCh := make(chan []string, 1)
+	type coalesceResult struct {
+		batch []string
+		err   error
+	}
+	doneCh := make(chan coalesceResult, 1)
 	go func() {
-		batch, _, _ := CoalesceFiles(t.Context(), "encrypt", []string{primaryFile}, 120*time.Millisecond, 1*time.Second, tr)
-		doneCh <- batch
+		batch, _, err := CoalesceFiles(t.Context(), "encrypt", []string{primaryFile}, 120*time.Millisecond, 1*time.Second, tr)
+		doneCh <- coalesceResult{batch: batch, err: err}
 	}()
 
-	var conn net.Conn
-	for range 20 {
-		var err error
-		conn, err = net.DialTimeout("unix", sockPath, 100*time.Millisecond)
-		if err == nil {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
+	select {
+	case <-hub.listened:
+	case <-time.After(1 * time.Second):
+		t.Fatal("timed out waiting for coalesce listener")
 	}
-	if conn == nil {
-		t.Fatal("failed to connect to coalesce socket")
+
+	conn, err := tr.Dial("encrypt", 500*time.Millisecond)
+	if err != nil {
+		t.Fatalf("failed to connect to coalesce socket: %v", err)
 	}
 	payload := []string{"", "relative/path.txt", "/tmp/bad\nline.txt", validSibling}
-	_ = json.NewEncoder(conn).Encode(payload)
+	if err := json.NewEncoder(conn).Encode(payload); err != nil {
+		_ = conn.Close()
+		t.Fatalf("failed to encode payload: %v", err)
+	}
 	_ = conn.Close()
 
-	got := <-doneCh
+	res := <-doneCh
+	if res.err != nil {
+		t.Fatalf("CoalesceFiles returned error: %v", res.err)
+	}
+	got := res.batch
 	slices.Sort(got)
 	want := []string{primaryFile, validSibling}
 	slices.Sort(want)

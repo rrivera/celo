@@ -40,6 +40,7 @@ archives:
     builds:
       - celo
       - celo-menu
+    allow_different_binary_count: true
     formats:
       - tar.gz
     format_overrides:
