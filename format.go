@@ -43,19 +43,40 @@ var (
 type FileKind uint8
 
 const (
+	// FileKindPlain indicates neither a CELO header nor a CLOB footer was
+	// detected.
 	FileKindPlain FileKind = iota
+	// FileKindEncrypted indicates the file begins with EncryptMagic.
 	FileKindEncrypted
+	// FileKindObfuscated indicates the file ends with ObfuscateMagic.
 	FileKindObfuscated
 )
 
-// EncryptHeader is the 72-byte authenticated header at the start of a CELO v2 stream.
+// EncryptHeader is the 72-byte authenticated header at the start of a CELO v2
+// stream:
+//
+//	[0..8)   Magic ("\x0a\x1aCELO\x0a\x1a")
+//	[8..10)  Version, KeyMode
+//	[10..16) Flags (uint16 LE), ChunkSize (uint32 LE)
+//	[16..25) KDFTime (uint32 LE), KDFMemoryKiB (uint32 LE), KDFThreads (uint8)
+//	[25..32) Reserved (zero bytes)
+//	[32..64) Salt (32 random bytes)
+//	[64..72) NoncePrefix (8 random bytes)
 type EncryptHeader struct {
-	Version     uint8
-	KeyMode     KeyMode
-	Flags       uint16
-	ChunkSize   uint32
-	KDF         KDFParams
-	Salt        [32]byte
+	// Version is the format version byte (must equal FormatVersion).
+	Version uint8
+	// KeyMode is the key derivation mode (KeyModePhrase or KeyModeKeyFile).
+	KeyMode KeyMode
+	// Flags holds reserved bitflags (must be 0 in v2).
+	Flags uint16
+	// ChunkSize is the plaintext chunk size in bytes ([MinChunkSize,
+	// MaxChunkSize]).
+	ChunkSize uint32
+	// KDF holds Argon2id parameters (zero for KeyModeKeyFile).
+	KDF KDFParams
+	// Salt is the per-file random salt for KDF/HKDF.
+	Salt [32]byte
+	// NoncePrefix is the per-file random 8-byte prefix for chunk GCM nonces.
 	NoncePrefix [8]byte
 }
 
@@ -138,11 +159,16 @@ func UnmarshalEncryptHeader(buf []byte) (EncryptHeader, error) {
 	return h, nil
 }
 
-// SparseConfig defines the deterministic byte ranges transformed by in-place obfuscation.
+// SparseConfig defines the deterministic byte ranges transformed by in-place
+// obfuscation.
 type SparseConfig struct {
-	HeadSize        uint32
-	TailSize        uint32
-	StrideInterval  uint32
+	// HeadSize is the leading byte range transformed from offset 0.
+	HeadSize uint32
+	// TailSize is the trailing byte range transformed before EOF.
+	TailSize uint32
+	// StrideInterval is the spacing in bytes between interior strided blocks.
+	StrideInterval uint32
+	// StrideBlockSize is the length in bytes of each interior strided block.
 	StrideBlockSize uint32
 }
 
@@ -171,20 +197,45 @@ func (s SparseConfig) Validate() error {
 	return nil
 }
 
-// ObfuscateFooter is the 160-byte authenticated footer appended to CLOB v2 files.
+// ObfuscateFooter is the 160-byte authenticated footer appended to CLOB v2
+// files:
+//
+//	[0..4)     Version, KeyMode, Flags (uint16 LE)
+//	[4..12)    OriginalSize (uint64 LE)
+//	[12..28)   HeadSize, TailSize, StrideInterval, StrideBlockSize (uint32 LE each)
+//	[28..37)   KDFTime, KDFMemoryKiB (uint32 LE each), KDFThreads (uint8)
+//	[37..40)   Reserved (zero bytes)
+//	[40..72)   Salt (32 random bytes)
+//	[72..88)   BaseNonce (16 random bytes)
+//	[88..120)  EmbeddedKey (32 random bytes for KeyModeKeyless, zero otherwise)
+//	[120..152) FooterMAC (HMAC-SHA256 over [0..120) || [152..160))
+//	[152..160) Magic ("\x0a\x1aCLOB\x0a\x1a")
 type ObfuscateFooter struct {
-	Version      uint8
-	KeyMode      KeyMode
-	Flags        uint16
+	// Version is the format version byte (must equal FormatVersion).
+	Version uint8
+	// KeyMode identifies keyless, passphrase, or keyfile mode.
+	KeyMode KeyMode
+	// Flags holds reserved bitflags (must be 0 in v2).
+	Flags uint16
+	// OriginalSize is the file size in bytes before the 160-byte footer was
+	// appended.
 	OriginalSize uint64
-	Sparse       SparseConfig
-	KDF          KDFParams
-	Salt         [32]byte
-	BaseNonce    [16]byte
-	EmbeddedKey  [32]byte
-	FooterMAC    [32]byte
+	// Sparse holds the sparse range geometry recorded at obfuscation time.
+	Sparse SparseConfig
+	// KDF holds Argon2id parameters (zero unless KeyModePhrase).
+	KDF KDFParams
+	// Salt is the per-file random salt for key derivation.
+	Salt [32]byte
+	// BaseNonce is the per-file random nonce used to derive per-range CTR IVs.
+	BaseNonce [16]byte
+	// EmbeddedKey is the embedded 32-byte key in KeyModeKeyless; all zeros
+	// otherwise.
+	EmbeddedKey [32]byte
+	// FooterMAC is the HMAC-SHA256 authenticating all footer metadata and magic.
+	FooterMAC [32]byte
 }
 
+// isAllZero reports whether every byte in b is zero.
 func isAllZero(b []byte) bool {
 	for _, v := range b {
 		if v != 0 {
@@ -233,6 +284,8 @@ func (f ObfuscateFooter) Validate() error {
 	return nil
 }
 
+// marshalWithoutMAC serializes all footer fields and trailing magic while
+// leaving the FooterMAC slot [120:152] zeroed for MAC computation.
 func (f ObfuscateFooter) marshalWithoutMAC() [ObfuscateFooterSize]byte {
 	var out [ObfuscateFooterSize]byte
 	out[0] = f.Version
@@ -255,6 +308,8 @@ func (f ObfuscateFooter) marshalWithoutMAC() [ObfuscateFooterSize]byte {
 	return out
 }
 
+// computeFooterMAC calculates HMAC-SHA256 over the footer body [0:120] and
+// trailing magic [152:160], excluding the MAC field [120:152] itself.
 func computeFooterMAC(macKey []byte, raw *[ObfuscateFooterSize]byte) []byte {
 	mac := hmac.New(sha256.New, macKey)
 	mac.Write(raw[0:120])
@@ -262,8 +317,8 @@ func computeFooterMAC(macKey []byte, raw *[ObfuscateFooterSize]byte) []byte {
 	return mac.Sum(nil)
 }
 
-// Seal validates the footer, computes HMAC-SHA256 over footer[0:120] || footer[152:160],
-// stores FooterMAC, and returns the serialized 160-byte footer.
+// Seal validates the footer, computes HMAC-SHA256 over footer[0:120] ||
+// footer[152:160], stores FooterMAC, and returns the serialized 160-byte footer.
 func (f *ObfuscateFooter) Seal(macKey []byte) ([ObfuscateFooterSize]byte, error) {
 	var out [ObfuscateFooterSize]byte
 	if len(macKey) != KeySize {

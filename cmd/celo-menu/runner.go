@@ -14,6 +14,7 @@ import (
 	"github.com/rrivera/celo/internal/fileio"
 )
 
+// isCanceled reports whether err represents a user-initiated dialog or context cancellation.
 func isCanceled(err error) bool {
 	return errors.Is(err, dialog.ErrCanceled) || errors.Is(err, context.Canceled)
 }
@@ -65,6 +66,8 @@ func RunMenuAction(ctx context.Context, args []string, ui dialog.Prompter) error
 	}
 }
 
+// checkOverwriteInteractive checks whether dst already exists and, if so, asks
+// the user via ui.ConfirmOverwrite whether to overwrite or skip the file.
 func checkOverwriteInteractive(src, dst string, ui dialog.Prompter) (proceed bool, overwrite bool, err error) {
 	if fileio.SamePathOrFile(src, dst) {
 		return true, true, nil
@@ -82,6 +85,7 @@ func checkOverwriteInteractive(src, dst string, ui dialog.Prompter) (proceed boo
 	return ok, ok, nil
 }
 
+// totalFileSizes sums the byte lengths of all regular files in paths for batch progress tracking.
 func totalFileSizes(paths []string) int64 {
 	var total int64
 	for _, p := range paths {
@@ -92,6 +96,8 @@ func totalFileSizes(paths []string) int64 {
 	return total
 }
 
+// menuEncrypt prompts for a passphrase or keyfile, streams all files through
+// celo.EncryptFile with a cancellable progress dialog, and summarizes the batch.
 func menuEncrypt(ctx context.Context, files []string, removeSource bool, ui dialog.Prompter) error {
 	method, err := ui.ChooseCredentialMethod("Celo — Encrypt")
 	if err != nil {
@@ -212,6 +218,8 @@ func menuEncrypt(ctx context.Context, files []string, removeSource bool, ui dial
 	return nil
 }
 
+// menuDecrypt pre-scans CELO v2 headers across files, prompts once per detected
+// KeyMode, and decrypts all valid files with a cancellable progress dialog.
 func menuDecrypt(ctx context.Context, files []string, removeSource bool, ui dialog.Prompter) error {
 	modes := make(map[string]celo.KeyMode, len(files))
 	needed := make(map[celo.KeyMode]bool)
@@ -338,6 +346,8 @@ func menuDecrypt(ctx context.Context, files []string, removeSource bool, ui dial
 	return nil
 }
 
+// menuObfuscate runs keyless in-place sparse obfuscation on files, confirming
+// any destination overwrite conflicts via native dialogs.
 func menuObfuscate(ctx context.Context, files []string, ui dialog.Prompter) error {
 	var (
 		completed int
@@ -374,6 +384,8 @@ func menuObfuscate(ctx context.Context, files []string, ui dialog.Prompter) erro
 	return nil
 }
 
+// menuUnobfuscate pre-scans CLOB v2 footers across files, runs keyless items
+// silently, prompts once per keyed mode present, and restores files in-place.
 func menuUnobfuscate(ctx context.Context, files []string, ui dialog.Prompter) error {
 	modes := make(map[string]celo.KeyMode, len(files))
 	needed := make(map[celo.KeyMode]bool)
@@ -447,6 +459,7 @@ func menuUnobfuscate(ctx context.Context, files []string, ui dialog.Prompter) er
 	return nil
 }
 
+// promptForMode acquires a Credential matching mode via the appropriate native dialog.
 func promptForMode(title string, mode celo.KeyMode, ui dialog.Prompter) (celo.Credential, error) {
 	switch mode {
 	case celo.KeyModeKeyless:

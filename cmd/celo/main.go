@@ -1,3 +1,6 @@
+// Command celo is the CLI for streaming AES-256-GCM file encryption (.celo),
+// fast in-place sparse obfuscation (.celob), keyfile generation, and Windows
+// context menu registration.
 package main
 
 import (
@@ -8,6 +11,7 @@ import (
 	"github.com/rrivera/celo/internal/termutil"
 )
 
+// version is overridden at build time via -ldflags "-X main.version=...".
 var version = "dev"
 
 func main() {

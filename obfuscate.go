@@ -17,18 +17,29 @@ import (
 
 // ByteRange represents a half-open byte interval [Offset, Offset+Length).
 type ByteRange struct {
+	// Offset is the starting byte offset in the file.
 	Offset int64
+	// Length is the number of bytes to transform starting at Offset.
 	Length int64
 }
 
 // ObfuscateOptions configures ObfuscateFile and UnobfuscateFile.
 type ObfuscateOptions struct {
-	Extension    string
+	// Extension is the custom extension used when HasCustomExt is true.
+	Extension string
+	// HasCustomExt causes Extension to override DefaultObfuscateExt (empty
+	// disables renaming).
 	HasCustomExt bool
-	Overwrite    bool
-	Sparse       SparseConfig
-	KDF          KDFParams
-	OnProgress   ProgressFunc
+	// Overwrite allows replacing an existing destination file.
+	Overwrite bool
+	// Sparse holds the sparse range geometry; zero defaults to
+	// DefaultSparseConfig().
+	Sparse SparseConfig
+	// KDF holds Argon2id parameters for KeyModePhrase; zero defaults to
+	// DefaultKDFParams().
+	KDF KDFParams
+	// OnProgress is an optional callback invoked after each transformed buffer.
+	OnProgress ProgressFunc
 }
 
 // ComputeSparseRanges computes the sorted, non-overlapping byte ranges to
@@ -75,6 +86,7 @@ func ComputeSparseRanges(origSize int64, cfg SparseConfig) ([]ByteRange, error) 
 	return ranges, nil
 }
 
+// resolveObfuscateExt returns the effective obfuscated file extension from opts.
 func resolveObfuscateExt(opts ObfuscateOptions) string {
 	if opts.HasCustomExt {
 		return opts.Extension
@@ -82,6 +94,8 @@ func resolveObfuscateExt(opts ObfuscateOptions) string {
 	return DefaultObfuscateExt
 }
 
+// checkDestinationAvailable verifies dstPath can be written to before any
+// in-place mutation begins on srcPath.
 func checkDestinationAvailable(srcPath, dstPath string, overwrite bool) error {
 	if fileio.SamePathOrFile(srcPath, dstPath) {
 		return nil
@@ -102,6 +116,9 @@ func checkDestinationAvailable(srcPath, dstPath string, overwrite bool) error {
 	return nil
 }
 
+// makeRangeIV derives a unique 16-byte AES-CTR IV for a range starting at
+// offset using a 96-bit SHA-256(baseNonce || offset) prefix and a zero 32-bit
+// block counter, supporting up to 64 GiB per range without counter overlap.
 func makeRangeIV(baseNonce [16]byte, offset int64) [16]byte {
 	var in [24]byte
 	copy(in[0:16], baseNonce[:])
@@ -112,6 +129,9 @@ func makeRangeIV(baseNonce [16]byte, offset int64) [16]byte {
 	return iv
 }
 
+// transformRangesInPlace XORs each range in f with its per-range AES-256-CTR
+// keystream using 64 KiB ReadAt/WriteAt buffers. Because CTR mode is its own
+// inverse, the same routine performs both obfuscation and unobfuscation.
 func transformRangesInPlace(ctx context.Context, f *os.File, ctrKey []byte, baseNonce [16]byte, ranges []ByteRange, onProgress ProgressFunc) error {
 	block, err := aes.NewCipher(ctrKey)
 	if err != nil {
@@ -158,8 +178,8 @@ func transformRangesInPlace(ctx context.Context, f *os.File, ctrKey []byte, base
 }
 
 // ObfuscateFile transforms path in-place using sparse AES-256-CTR, appends the
-// authenticated 160-byte CLOB v2 footer, and renames to add the configured extension
-// (default ".celob").
+// authenticated 160-byte CLOB v2 footer, and renames to add the configured
+// extension (default ".celob").
 func ObfuscateFile(ctx context.Context, path string, cred Credential, opts ObfuscateOptions) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err

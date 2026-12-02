@@ -8,6 +8,8 @@ import (
 	"golang.org/x/sys/windows/registry"
 )
 
+// winMenuRoot is the per-user HKCU Registry key for Explorer's "Celo" submenu
+// (requires no Administrator privileges).
 const winMenuRoot = `Software\Classes\*\shell\Celo`
 
 // Install registers the per-user cascading Celo submenu in HKCU Registry.
@@ -62,6 +64,8 @@ func Install(opts Options) (InstallReport, error) {
 }
 
 // Uninstall deletes the per-user Celo context menu keys from HKCU Registry.
+// Keys are removed bottom-up because Windows Registry requires leaf keys to be
+// deleted before their parent keys.
 func Uninstall(_ Options) (InstallReport, error) {
 	removed := false
 	for _, a := range DefaultActions() {

@@ -97,6 +97,8 @@ func normalizeFlagArgs(args []string, boolFlags map[string]bool) []string {
 	return append(flags, positional...)
 }
 
+// flagWasSet reports whether flag name was explicitly passed on the command line,
+// distinguishing an explicit -ext "" from the default flag value.
 func flagWasSet(fs *flag.FlagSet, name string) bool {
 	found := false
 	fs.Visit(func(f *flag.Flag) {
@@ -107,6 +109,7 @@ func flagWasSet(fs *flag.FlagSet, name string) bool {
 	return found
 }
 
+// runEncrypt parses flags and encrypts all matched files with streaming AES-256-GCM.
 func runEncrypt(ctx context.Context, args []string, env func(string) string, stdout, stderr io.Writer, readPass termutil.PasswordReader) int {
 	fs := flag.NewFlagSet("encrypt", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -182,6 +185,8 @@ func runEncrypt(ctx context.Context, args []string, env func(string) string, std
 	return 0
 }
 
+// runDecrypt parses flags, pre-scans CELO v2 headers so each detected KeyMode
+// is resolved at most once, and decrypts all matched files.
 func runDecrypt(ctx context.Context, args []string, env func(string) string, stdout, stderr io.Writer, readPass termutil.PasswordReader) int {
 	fs := flag.NewFlagSet("decrypt", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -288,6 +293,7 @@ func runDecrypt(ctx context.Context, args []string, env func(string) string, std
 	return 0
 }
 
+// runObfuscate parses flags and performs in-place sparse obfuscation on all matched files.
 func runObfuscate(ctx context.Context, args []string, env func(string) string, stdout, stderr io.Writer, readPass termutil.PasswordReader) int {
 	fs := flag.NewFlagSet("obfuscate", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -360,6 +366,8 @@ func runObfuscate(ctx context.Context, args []string, env func(string) string, s
 	return 0
 }
 
+// runUnobfuscate parses flags, pre-scans CLOB v2 footers so each detected KeyMode
+// is resolved at most once, and reverses obfuscation in-place.
 func runUnobfuscate(ctx context.Context, args []string, env func(string) string, stdout, stderr io.Writer, readPass termutil.PasswordReader) int {
 	fs := flag.NewFlagSet("unobfuscate", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -462,6 +470,7 @@ func runUnobfuscate(ctx context.Context, args []string, env func(string) string,
 	return 0
 }
 
+// runKeygen generates a new random Celo v2 keyfile at the path given by -o.
 func runKeygen(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("keygen", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -488,6 +497,7 @@ func runKeygen(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+// runInstallMenu registers the Windows Explorer right-click submenu via desktop/menu.
 func runInstallMenu(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("install-menu", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -515,6 +525,7 @@ func runInstallMenu(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+// runUninstallMenu removes the Windows Explorer right-click submenu via desktop/menu.
 func runUninstallMenu(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("uninstall-menu", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -538,6 +549,8 @@ func runUninstallMenu(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+// printSummary writes a batch completion summary and lists each output path
+// using %s formatting so filenames containing '%' are printed literally.
 func printSummary(w io.Writer, verb string, paths []string, failed int) {
 	_, _ = fmt.Fprintf(w, "%d file(s) %s. (%d failed)\n", len(paths), verb, failed)
 	for _, p := range paths {

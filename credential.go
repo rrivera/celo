@@ -46,6 +46,7 @@ const (
 	KeyModeKeyFile KeyMode = 0x02
 )
 
+// String returns a human-readable name for the KeyMode.
 func (m KeyMode) String() string {
 	switch m {
 	case KeyModeKeyless:
@@ -61,9 +62,12 @@ func (m KeyMode) String() string {
 
 // KDFParams holds Argon2id parameters stored in file headers and footers.
 type KDFParams struct {
-	Time      uint32
+	// Time is the number of Argon2id passes (iterations).
+	Time uint32
+	// MemoryKiB is the Argon2id memory cost in KiB.
 	MemoryKiB uint32
-	Threads   uint8
+	// Threads is the Argon2id parallelism degree.
+	Threads uint8
 }
 
 // DefaultKDFParams returns the default Argon2id parameters (t=1, m=64 MiB, p=4).
@@ -167,7 +171,10 @@ func (c *Credential) Wipe() {
 	c.secret = nil
 }
 
-// GenerateKeyFile creates a new random 32-byte keyfile at path with 0600 permissions.
+// GenerateKeyFile creates a new random 32-byte keyfile at path in the
+// "CELO-KEY-V2:<base64>\n" format with 0600 permissions on POSIX systems.
+// When overwrite is false, creation uses O_EXCL and returns
+// ErrDestinationExists if path already exists.
 func GenerateKeyFile(path string, overwrite bool) error {
 	raw := make([]byte, KeySize)
 	defer clear(raw)
@@ -216,7 +223,10 @@ func ParseKeyFile(data []byte) ([]byte, error) {
 	return raw, nil
 }
 
-// DeriveEncryptKey derives the 32-byte AES-256-GCM key for encrypted files.
+// DeriveEncryptKey derives the 32-byte AES-256-GCM key for encrypted files
+// using Argon2id (for KeyModePhrase) followed by HKDF-SHA256 with the
+// "celo-v2-enc" domain separation label. Callers should zero the returned
+// slice with clear when finished.
 func DeriveEncryptKey(cred Credential, salt []byte, kdf KDFParams) ([]byte, error) {
 	if len(salt) != SaltSize {
 		return nil, fmt.Errorf("%w: salt length %d, want %d", ErrCorruptHeader, len(salt), SaltSize)
@@ -249,8 +259,10 @@ func DeriveEncryptKey(cred Credential, salt []byte, kdf KDFParams) ([]byte, erro
 	return key, nil
 }
 
-// DeriveObfuscateKeys derives the 32-byte CTR key, 32-byte HMAC key, and
-// (for KeyModeKeyless) the 32-byte embedded key stored in the footer.
+// DeriveObfuscateKeys derives independent 32-byte AES-CTR and HMAC-SHA256 keys
+// via HKDF-SHA256 ("celo-v2-obf-ctr" and "celo-v2-obf-mac"). For KeyModeKeyless,
+// it also returns the 32-byte embeddedKey to be stored in the CLOB v2 footer.
+// Callers should zero returned key slices with clear when finished.
 func DeriveObfuscateKeys(cred Credential, salt []byte, kdf KDFParams) (ctrKey, macKey, embeddedKey []byte, err error) {
 	if len(salt) != SaltSize {
 		return nil, nil, nil, fmt.Errorf("%w: salt length %d, want %d", ErrCorruptFooter, len(salt), SaltSize)

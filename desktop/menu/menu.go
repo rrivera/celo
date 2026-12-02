@@ -1,3 +1,5 @@
+// Package menu manages per-user OS right-click context menu registration for
+// Celo (Windows Explorer HKCU Registry; returns ErrUnsupportedOS elsewhere).
 package menu
 
 import (
@@ -10,14 +12,19 @@ import (
 	"strings"
 )
 
-// ErrUnsupportedOS is returned when context menu registration is not implemented on the current OS.
+// ErrUnsupportedOS is returned when context menu registration is not
+// implemented on the current OS.
 var ErrUnsupportedOS = errors.New("context menu unsupported on this OS")
 
 // ActionSpec defines one right-click context menu action under the Celo submenu.
 type ActionSpec struct {
-	ID    string
+	// ID is the stable registry subkey name determining display order.
+	ID string
+	// Label is the menu item text displayed to the user.
 	Label string
-	Args  []string
+	// Args are the subcommand and flags passed to celo-menu before the file
+	// path.
+	Args []string
 }
 
 // DefaultActions returns the six Celo context menu actions in display order.
@@ -34,15 +41,21 @@ func DefaultActions() []ActionSpec {
 
 // Options configures Install and Uninstall.
 type Options struct {
+	// MenuBinaryPath is an explicit path to celo-menu.exe; auto-detected when
+	// empty.
 	MenuBinaryPath string
 }
 
-// InstallReport lists the file managers or OS registries updated by Install or Uninstall.
+// InstallReport lists the OS integration targets updated by Install or
+// Uninstall.
 type InstallReport struct {
+	// Targets lists the modified target identifiers (e.g.
+	// "windows-explorer-hkcu").
 	Targets []string
 }
 
-// FormatWindowsCommand builds a Windows Registry shell command line for celo-menu.exe.
+// FormatWindowsCommand builds a Windows Registry shell command line for the
+// compiled celo-menu.exe.
 func FormatWindowsCommand(binPath string, args []string) string {
 	var b strings.Builder
 	b.WriteByte('"')
@@ -56,8 +69,8 @@ func FormatWindowsCommand(binPath string, args []string) string {
 	return b.String()
 }
 
-// ResolveMenuBinaryPath locates the sibling celo-menu binary next to the current
-// executable, falling back to $PATH.
+// ResolveMenuBinaryPath locates the sibling celo-menu binary next to the
+// current executable, falling back to $PATH.
 func ResolveMenuBinaryPath() (string, error) {
 	binName := "celo-menu"
 	if runtime.GOOS == "windows" {

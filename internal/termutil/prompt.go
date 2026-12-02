@@ -1,3 +1,5 @@
+// Package termutil provides cross-platform no-echo terminal passphrase prompts
+// and confirmation retry loops.
 package termutil
 
 import (
@@ -49,7 +51,8 @@ func ReadPhrase(w io.Writer, prompt string, read PasswordReader) ([]byte, error)
 }
 
 // ReadAndConfirmPhrase prompts for a passphrase and confirmation up to retries
-// attempts. Passing retries == 0 allows unlimited retries.
+// attempts, zeroing failed attempts in memory. Passing retries == 0 allows
+// unlimited retries.
 func ReadAndConfirmPhrase(w io.Writer, retries uint32, read PasswordReader) ([]byte, error) {
 	if read == nil {
 		read = DefaultPasswordReader()

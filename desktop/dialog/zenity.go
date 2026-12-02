@@ -10,6 +10,8 @@ import (
 	"github.com/ncruces/zenity"
 )
 
+// zenityPrompter implements Prompter using github.com/ncruces/zenity
+// (native Win32 dialogs on Windows; zero CGo).
 type zenityPrompter struct{}
 
 // NewZenityPrompter returns a Prompter backed by zero-CGo native OS dialogs.
@@ -17,6 +19,8 @@ func NewZenityPrompter() Prompter {
 	return &zenityPrompter{}
 }
 
+// mapZenityErr normalizes zenity.ErrCanceled to dialog.ErrCanceled so callers
+// do not depend on the underlying dialog package.
 func mapZenityErr(err error) error {
 	if err == nil {
 		return nil
@@ -107,6 +111,8 @@ func (z *zenityPrompter) ConfirmOverwrite(path string) (bool, error) {
 	return false, err
 }
 
+// zenityProgressHandle wraps a zenity.ProgressDialog with idempotent Close
+// semantics and cancels the associated context when dismissed.
 type zenityProgressHandle struct {
 	dlg       zenity.ProgressDialog
 	cancel    context.CancelFunc
@@ -142,6 +148,8 @@ func (z *zenityPrompter) StartProgress(parent context.Context, title, text strin
 	_ = dlg.Text(text)
 
 	ctx, cancel := context.WithCancel(parent)
+	// Bridge UI Cancel clicks and parent context cancellation in both directions
+	// without leaking the watcher goroutine when Close() is called.
 	go func() {
 		select {
 		case <-dlg.Done():

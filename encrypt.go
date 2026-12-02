@@ -17,28 +17,44 @@ import (
 	"github.com/rrivera/celo/internal/fileio"
 )
 
-// ProgressFunc receives cumulative processed bytes and total expected bytes (0 if unknown).
+// ProgressFunc receives cumulative processed bytes and total expected bytes
+// (0 if unknown).
 type ProgressFunc func(processedBytes, totalBytes int64)
 
 // StreamOptions configures EncryptStream and DecryptStream.
 type StreamOptions struct {
-	ChunkSize  uint32
-	KDF        KDFParams
+	// ChunkSize is the plaintext chunk size in bytes; 0 defaults to
+	// DefaultChunkSize (64 KiB).
+	ChunkSize uint32
+	// KDF holds Argon2id parameters for KeyModePhrase; zero defaults to
+	// DefaultKDFParams().
+	KDF KDFParams
+	// TotalBytes is the expected input size passed to OnProgress (0 if unknown).
 	TotalBytes int64
+	// OnProgress is an optional callback invoked after each chunk.
 	OnProgress ProgressFunc
 }
 
 // FileOptions configures EncryptFile and DecryptFile.
 type FileOptions struct {
-	Extension    string
+	// Extension is the custom extension used when HasCustomExt is true.
+	Extension string
+	// HasCustomExt causes Extension to override DefaultEncryptExt (empty disables renaming).
 	HasCustomExt bool
-	Overwrite    bool
+	// Overwrite allows replacing an existing destination file.
+	Overwrite bool
+	// RemoveSource deletes the source file after a successful write (ignored if src == dst).
 	RemoveSource bool
-	ChunkSize    uint32
-	KDF          KDFParams
-	OnProgress   ProgressFunc
+	// ChunkSize is the plaintext chunk size in bytes; 0 defaults to DefaultChunkSize.
+	ChunkSize uint32
+	// KDF holds Argon2id parameters for KeyModePhrase; zero defaults to DefaultKDFParams().
+	KDF KDFParams
+	// OnProgress is an optional callback invoked after each chunk.
+	OnProgress ProgressFunc
 }
 
+// makeChunkNonce builds the unique 12-byte GCM nonce for chunkIndex by
+// concatenating the 8-byte header prefix with the 4-byte big-endian counter.
 func makeChunkNonce(prefix [8]byte, chunkIndex uint32) [12]byte {
 	var nonce [12]byte
 	copy(nonce[0:8], prefix[:])
@@ -46,6 +62,9 @@ func makeChunkNonce(prefix [8]byte, chunkIndex uint32) [12]byte {
 	return nonce
 }
 
+// makeChunkAAD builds the 37-byte GCM additional authenticated data binding
+// the SHA-256 header hash, chunkIndex, and final-chunk flag to prevent header
+// tampering, chunk reordering, or stream truncation.
 func makeChunkAAD(headerHash [32]byte, chunkIndex uint32, isFinal bool) [37]byte {
 	var aad [37]byte
 	copy(aad[0:32], headerHash[:])
@@ -56,6 +75,8 @@ func makeChunkAAD(headerHash [32]byte, chunkIndex uint32, isFinal bool) [37]byte
 	return aad
 }
 
+// readAtMostFull fills buf from r, treating both io.EOF and io.ErrUnexpectedEOF
+// as a clean end-of-stream signal so callers can identify the final STREAM chunk.
 func readAtMostFull(r io.Reader, buf []byte) (int, bool, error) {
 	n, err := io.ReadFull(r, buf)
 	if err == nil {
@@ -119,6 +140,8 @@ func EncryptStream(ctx context.Context, dst io.Writer, src io.Reader, cred Crede
 
 	hdrHash := sha256.Sum256(rawHdr[:])
 	cSize := int(chunkSize)
+	// Read one extra lookahead byte so we know whether more plaintext follows
+	// before sealing the current chunk with isFinal=false or isFinal=true.
 	readBuf := make([]byte, cSize+1)
 	defer clear(readBuf)
 	ctBuf := make([]byte, 0, cSize+aead.Overhead())
@@ -213,6 +236,8 @@ func DecryptStream(ctx context.Context, dst io.Writer, src io.Reader, cred Crede
 
 	hdrHash := sha256.Sum256(rawHdr[:])
 	cipherChunkLen := int(hdr.ChunkSize) + aead.Overhead()
+	// Read one extra lookahead byte so we can authenticate the final chunk with
+	// isFinal=1 without requiring length prefixes between chunks.
 	readBuf := make([]byte, cipherChunkLen+1)
 	plainBuf := make([]byte, 0, hdr.ChunkSize)
 	defer clear(plainBuf)
@@ -234,7 +259,8 @@ func DecryptStream(ctx context.Context, dst io.Writer, src io.Reader, cred Crede
 		}
 		total := carry + n
 		if total == 0 {
-			// Stream ended with no final authenticated chunk (truncated right after header or chunk boundary).
+			// Stream ended with no final authenticated chunk (truncated right
+			// after header or chunk boundary).
 			return ErrAuthFailed
 		}
 
@@ -285,6 +311,7 @@ func DecryptStream(ctx context.Context, dst io.Writer, src io.Reader, cred Crede
 	}
 }
 
+// resolveEncryptExt returns the effective encrypted file extension from opts.
 func resolveEncryptExt(opts FileOptions) string {
 	if opts.HasCustomExt {
 		return opts.Extension
@@ -292,6 +319,8 @@ func resolveEncryptExt(opts FileOptions) string {
 	return DefaultEncryptExt
 }
 
+// mapFileIOErr translates internal/fileio and os errors into package celo
+// sentinel errors wrapped in a *FileError.
 func mapFileIOErr(op, path string, err error) error {
 	if err == nil {
 		return nil
@@ -343,7 +372,8 @@ func EncryptFile(ctx context.Context, srcPath string, cred Credential, opts File
 			TotalBytes: fi.Size(),
 			OnProgress: opts.OnProgress,
 		})
-		// Explicitly close srcFile before AtomicWrite renames temp -> dstPath (Windows safety).
+		// Explicitly close srcFile before AtomicWrite renames temp -> dstPath
+		// (Windows safety).
 		closeErr := srcFile.Close()
 		return errors.Join(encErr, closeErr)
 	})

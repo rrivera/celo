@@ -9,6 +9,7 @@ import (
 	"github.com/rrivera/celo/internal/termutil"
 )
 
+// credFlags groups CLI flags that select how credentials are sourced.
 type credFlags struct {
 	keyPath   string
 	phrase    bool
@@ -16,6 +17,7 @@ type credFlags struct {
 	noConfirm bool
 }
 
+// validateExclusive rejects conflicting combinations of -key with -phrase or -phrase-env.
 func (f credFlags) validateExclusive() error {
 	if f.keyPath != "" && (f.phrase || f.phraseEnv != "") {
 		return errors.New("flags -key and -phrase/-phrase-env are mutually exclusive")
@@ -23,6 +25,8 @@ func (f credFlags) validateExclusive() error {
 	return nil
 }
 
+// resolveEncryptCredential selects the encryption credential using the precedence:
+// -phrase-env > -phrase > -key > CELO_KEY_FILE > interactive passphrase prompt.
 func resolveEncryptCredential(cf credFlags, env func(string) string, w io.Writer, readPass termutil.PasswordReader) (celo.Credential, error) {
 	if err := cf.validateExclusive(); err != nil {
 		return celo.Credential{}, err
@@ -46,6 +50,9 @@ func resolveEncryptCredential(cf credFlags, env func(string) string, w io.Writer
 	return readInteractivePhrase(w, !cf.noConfirm, readPass)
 }
 
+// resolveObfuscateCredential selects the obfuscation credential. Unlike encrypt,
+// obfuscation defaults to keyless even when CELO_KEY_FILE is set unless a keyed
+// flag (-key, -phrase, or -phrase-env) is passed explicitly.
 func resolveObfuscateCredential(cf credFlags, env func(string) string, w io.Writer, readPass termutil.PasswordReader) (celo.Credential, error) {
 	if err := cf.validateExclusive(); err != nil {
 		return celo.Credential{}, err
@@ -102,6 +109,8 @@ func resolveModeCredential(mode celo.KeyMode, cf credFlags, env func(string) str
 	}
 }
 
+// readInteractivePhrase prompts for a passphrase (with optional 3-try
+// confirmation) and zeroes the temporary input buffer after constructing the Credential.
 func readInteractivePhrase(w io.Writer, confirm bool, readPass termutil.PasswordReader) (celo.Credential, error) {
 	var (
 		raw []byte

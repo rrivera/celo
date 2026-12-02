@@ -10,15 +10,20 @@ import (
 )
 
 const (
+	// defaultCoalesceDebounce is the idle window the primary instance waits
+	// after the last sibling arrival before closing the pipe and running the batch.
 	defaultCoalesceDebounce = 250 * time.Millisecond
-	defaultCoalesceMaxWait  = 1 * time.Second
+	// defaultCoalesceMaxWait caps total coalescing delay when many files are selected.
+	defaultCoalesceMaxWait = 1 * time.Second
 )
 
 // PipeTransport abstracts OS-specific named-pipe / socket listeners so the
 // batch coalescing state machine is cross-platform testable.
 type PipeTransport struct {
+	// Listen binds the per-action IPC endpoint for the primary instance.
 	Listen func(key string) (net.Listener, error)
-	Dial   func(key string, timeout time.Duration) (net.Conn, error)
+	// Dial connects a secondary instance to an already-bound primary endpoint.
+	Dial func(key string, timeout time.Duration) (net.Conn, error)
 }
 
 // CoalesceFiles elects a single primary instance for actionKey. Secondary
@@ -102,6 +107,8 @@ func CoalesceFiles(ctx context.Context, actionKey string, files []string, deboun
 	}
 }
 
+// sendToPrimary dials the primary instance's pipe with short retries (handling
+// startup races) and forwards files as a JSON array.
 func sendToPrimary(actionKey string, files []string, tr PipeTransport) error {
 	var lastErr error
 	for range 5 {
@@ -122,6 +129,7 @@ func sendToPrimary(actionKey string, files []string, tr PipeTransport) error {
 	return lastErr
 }
 
+// dedupePaths removes duplicate paths after filepath.Clean while preserving order.
 func dedupePaths(paths []string) []string {
 	seen := make(map[string]struct{}, len(paths))
 	out := make([]string, 0, len(paths))

@@ -1,3 +1,6 @@
+// Command celo-menu is the Windows GUI-subsystem helper binary invoked by
+// Windows Explorer's right-click Celo submenu. It coalesces multi-file Explorer
+// launches over a per-user named pipe and drives native dialogs via desktop/dialog.
 package main
 
 import (

@@ -15,11 +15,11 @@ import (
 )
 
 type mockProgress struct {
-	mu           sync.Mutex
-	maxPct       int
-	closed       bool
-	cancelAtPct  int
-	cancelFn     context.CancelFunc
+	mu          sync.Mutex
+	maxPct      int
+	closed      bool
+	cancelAtPct int
+	cancelFn    context.CancelFunc
 }
 
 func (m *mockProgress) SetPercent(pct int) error {
@@ -43,14 +43,14 @@ func (m *mockProgress) Close() error {
 }
 
 type mockPrompter struct {
-	method          dialog.Method
-	password        []byte
-	passwordErr     error
-	keyFile         string
-	keyFileErr      error
-	overwriteResp   bool
-	overwriteErr    error
-	cancelAtPct     int
+	method        dialog.Method
+	password      []byte
+	passwordErr   error
+	keyFile       string
+	keyFileErr    error
+	overwriteResp bool
+	overwriteErr  error
+	cancelAtPct   int
 
 	mu             sync.Mutex
 	chooseCalls    int
