@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/rrivera/celo"
+	"github.com/rrivera/celo/desktop/menu"
 	"github.com/rrivera/celo/internal/fileio"
 	"github.com/rrivera/celo/internal/termutil"
 )
@@ -488,13 +489,53 @@ func runKeygen(args []string, stdout, stderr io.Writer) int {
 }
 
 func runInstallMenu(args []string, stdout, stderr io.Writer) int {
-	_, _ = fmt.Fprintln(stderr, "install-menu is not wired yet")
-	return 1
+	fs := flag.NewFlagSet("install-menu", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	var binPath string
+	fs.StringVar(&binPath, "bin", "", "Path to celo-menu executable (auto-detected if empty)")
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+
+	rep, err := menu.Install(menu.Options{MenuBinaryPath: binPath})
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	if len(rep.Targets) == 0 {
+		_, _ = fmt.Fprintln(stdout, "No supported file managers detected.")
+		return 0
+	}
+	_, _ = fmt.Fprintf(stdout, "Installed Celo context menu for: %s\n", strings.Join(rep.Targets, ", "))
+	return 0
 }
 
 func runUninstallMenu(args []string, stdout, stderr io.Writer) int {
-	_, _ = fmt.Fprintln(stderr, "uninstall-menu is not wired yet")
-	return 1
+	fs := flag.NewFlagSet("uninstall-menu", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+
+	rep, err := menu.Uninstall(menu.Options{})
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	if len(rep.Targets) == 0 {
+		_, _ = fmt.Fprintln(stdout, "No Celo context menu entries found to remove.")
+		return 0
+	}
+	_, _ = fmt.Fprintf(stdout, "Removed Celo context menu from: %s\n", strings.Join(rep.Targets, ", "))
+	return 0
 }
 
 func printSummary(w io.Writer, verb string, paths []string, failed int) {
