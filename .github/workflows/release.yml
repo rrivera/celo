@@ -1,0 +1,91 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  goreleaser:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+
+      - name: Run GoReleaser
+        uses: goreleaser/goreleaser-action@e435ccd777264be153ace6237001ef4d979d3a7a # v6
+        with:
+          version: '~> v2'
+          args: release --clean
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  windows-installer:
+    needs: goreleaser
+    runs-on: windows-latest
+    strategy:
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+
+      - name: Build Windows binaries (${{ matrix.arch }})
+        shell: pwsh
+        run: |
+          $version = "${{ github.ref_name }}".TrimStart("v")
+          $binDir = "dist\windows-${{ matrix.arch }}"
+          New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+          $env:GOOS = "windows"
+          $env:GOARCH = "${{ matrix.arch }}"
+          $env:CGO_ENABLED = "0"
+          go build -trimpath -ldflags="-s -w -X main.version=$version" -o "$binDir\celo.exe" ./cmd/celo
+          go build -trimpath -ldflags="-s -w -H=windowsgui -X main.version=$version" -o "$binDir\celo-menu.exe" ./cmd/celo-menu
+
+      - name: Build Inno Setup installer (${{ matrix.arch }})
+        shell: pwsh
+        run: |
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc) {
+            $defaultPath = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            if (Test-Path $defaultPath) {
+              $iscc = $defaultPath
+            } else {
+              choco install innosetup -y --no-progress
+              $iscc = $defaultPath
+            }
+          }
+          $version = "${{ github.ref_name }}".TrimStart("v")
+          & $iscc `
+            "/DAppVersion=$version" `
+            "/DArch=${{ matrix.arch }}" `
+            "/DBinDir=dist\windows-${{ matrix.arch }}" `
+            "/DOutDir=dist" `
+            "packaging\windows\celo.iss"
+
+      - name: Upload installer and checksum to GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $version = "${{ github.ref_name }}".TrimStart("v")
+          $installerName = "celo-setup-$version-windows-${{ matrix.arch }}.exe"
+          $installerPath = "dist\$installerName"
+          $hash = (Get-FileHash -Algorithm SHA256 -Path $installerPath).Hash.ToLowerInvariant()
+          "$hash  $installerName" | Set-Content -Encoding ascii "$installerPath.sha256"
+          gh release upload "${{ github.ref_name }}" $installerPath "$installerPath.sha256" --clobber

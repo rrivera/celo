@@ -47,6 +47,26 @@ archives:
         formats:
           - zip
 
+nfpms:
+  - id: celo
+    package_name: celo
+    ids:
+      - celo
+    formats:
+      - deb
+    bindir: /usr/bin
+    homepage: https://github.com/rrivera/celo
+    maintainer: Celo authors
+    description: Streaming authenticated file encryption (.celo) and sparse obfuscation (.celob)
+    license: MIT
+    section: utils
+    priority: optional
+    contents:
+      - src: LICENSE
+        dst: /usr/share/doc/celo/copyright
+      - src: README.md
+        dst: /usr/share/doc/celo/README.md
+
 checksum:
   name_template: "checksums.txt"
   algorithm: sha256
