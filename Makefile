@@ -33,6 +33,9 @@ build-all:
 	@for target in linux/amd64 linux/arm64 windows/amd64 windows/arm64 darwin/amd64 darwin/arm64; do \
 		GOOS=$${target%/*} GOARCH=$${target#*/} CGO_ENABLED=0 go build -trimpath -o /dev/null ./cmd/celo || exit 1; \
 	done
+	@for target in linux/amd64 linux/arm64; do \
+		GOOS=$${target%/*} GOARCH=$${target#*/} CGO_ENABLED=0 go build -trimpath -o /dev/null ./cmd/celo-menu || exit 1; \
+	done
 	@for target in windows/amd64 windows/arm64; do \
 		GOOS=$${target%/*} GOARCH=$${target#*/} CGO_ENABLED=0 go build -trimpath -ldflags="-H=windowsgui" -o /dev/null ./cmd/celo-menu || exit 1; \
 	done

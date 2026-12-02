@@ -1,5 +1,6 @@
 // Package menu manages per-user OS right-click context menu registration for
-// Celo (Windows Explorer HKCU Registry; returns ErrUnsupportedOS elsewhere).
+// Celo (Linux file managers Dolphin/Nemo/Nautilus/Thunar and Windows Explorer
+// HKCU Registry; returns ErrUnsupportedOS elsewhere).
 package menu
 
 import (
@@ -18,7 +19,7 @@ var ErrUnsupportedOS = errors.New("context menu unsupported on this OS")
 
 // ActionSpec defines one right-click context menu action under the Celo submenu.
 type ActionSpec struct {
-	// ID is the stable registry subkey name determining display order.
+	// ID is the stable action identifier determining display order.
 	ID string
 	// Label is the menu item text displayed to the user.
 	Label string
@@ -39,18 +40,25 @@ func DefaultActions() []ActionSpec {
 	}
 }
 
-// Options configures Install and Uninstall.
+// Options configures Install and Uninstall. Empty fields default to the
+// current user's environment.
 type Options struct {
-	// MenuBinaryPath is an explicit path to celo-menu.exe; auto-detected when
-	// empty.
+	// MenuBinaryPath is an explicit path to celo-menu (celo-menu.exe on
+	// Windows); auto-detected when empty.
 	MenuBinaryPath string
+	// XDGDataHome overrides $XDG_DATA_HOME (~/.local/share) on Linux.
+	XDGDataHome string
+	// XDGConfigHome overrides $XDG_CONFIG_HOME (~/.config) on Linux.
+	XDGConfigHome string
+	// LookPath overrides exec.LookPath for file manager detection on Linux.
+	LookPath func(string) (string, error)
 }
 
 // InstallReport lists the OS integration targets updated by Install or
 // Uninstall.
 type InstallReport struct {
-	// Targets lists the modified target identifiers (e.g.
-	// "windows-explorer-hkcu").
+	// Targets lists the modified target identifiers (e.g. "dolphin", "nemo",
+	// "nautilus", "thunar", or "windows-explorer-hkcu").
 	Targets []string
 }
 
@@ -71,8 +79,8 @@ func FormatWindowsCommand(binPath string, args []string) string {
 }
 
 // ValidateMenuBinaryPath canonicalizes binPath to an absolute regular file path
-// and rejects quotes or control characters that could corrupt Registry command
-// strings.
+// and rejects quotes or control characters that could corrupt desktop or
+// Registry command strings.
 func ValidateMenuBinaryPath(binPath string) (string, error) {
 	if binPath == "" {
 		return "", errors.New("menu binary path must not be empty")

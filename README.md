@@ -1,6 +1,6 @@
 # Celo
 
-Celo is a cross-platform Go library and CLI for **streaming authenticated file encryption** (`.celo`) and **sub-second in-place sparse obfuscation** (`.celob`) for large (>1 GB) files, with support for passphrases, portable saved keyfiles, and a Windows right-click context menu.
+Celo is a cross-platform Go library and CLI for **streaming authenticated file encryption** (`.celo`) and **sub-second in-place sparse obfuscation** (`.celob`) for large (>1 GB) files, with support for passphrases, portable saved keyfiles, and Linux/Windows right-click context menus.
 
 ---
 
@@ -18,7 +18,11 @@ Celo is a cross-platform Go library and CLI for **streaming authenticated file e
 Requires Go 1.27+ to build from source (`CGO_ENABLED=0`):
 
 ```bash
-# Linux / macOS (CLI)
+# Linux (CLI + optional right-click helper)
+go build -o celo ./cmd/celo
+go build -o celo-menu ./cmd/celo-menu
+
+# macOS (CLI)
 go build -o celo ./cmd/celo
 ```
 
@@ -91,17 +95,18 @@ celo u movie.mp4.celob
 
 Run `celo <command> -h` or `celo version` (`v`) for details.
 
-### Right-Click Context Menu (Windows)
+### Right-Click Context Menu (Linux & Windows)
 
-Place `celo-menu.exe` next to `celo.exe` (or on your `PATH`), then run:
+Place `celo-menu` (`celo-menu.exe` on Windows) next to `celo` or on your `PATH`, then run:
 
-```powershell
+```bash
 celo install-menu
 # To remove later:
 celo uninstall-menu
 ```
 
-Registers a per-user `Celo` cascading submenu in `HKCU` (no admin required) with zero external dependencies, native Win32 dialogs, named-pipe multi-file batch coalescing, overwrite confirmation, and cancellable progress dialogs.
+- **Linux**: Auto-detects and configures **Dolphin (KDE)**, **Nemo (Cinnamon)**, **Nautilus (GNOME scripts)**, and **Thunar (XFCE)** under user directories (no root required). GUI prompts use `zenity` or `kdialog` when installed.
+- **Windows**: Registers a per-user `Celo` cascading submenu in `HKCU` (no admin required) with zero external dependencies, native Win32 dialogs, named-pipe multi-file batch coalescing, overwrite confirmation, and cancellable progress dialogs.
 
 ---
 

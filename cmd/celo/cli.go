@@ -27,8 +27,8 @@ Commands:
   obfuscate, o     Fast in-place sparse obfuscation for large files (.celob)
   unobfuscate, u   Reverse in-place obfuscation
   keygen, k        Generate a portable 32-byte keyfile
-  install-menu     Install right-click context menu (Windows)
-  uninstall-menu   Remove right-click context menu (Windows)
+  install-menu     Install right-click context menu (Linux & Windows)
+  uninstall-menu   Remove right-click context menu (Linux & Windows)
   version, v       Show version information
 
 Run "celo <command> -h" for command-specific flags.
@@ -621,7 +621,7 @@ func runKeygen(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-// runInstallMenu registers the Windows Explorer right-click submenu via desktop/menu.
+// runInstallMenu registers the OS right-click context menu via desktop/menu.
 func runInstallMenu(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("install-menu", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -654,7 +654,7 @@ func runInstallMenu(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-// runUninstallMenu removes the Windows Explorer right-click submenu via desktop/menu.
+// runUninstallMenu removes the OS right-click context menu via desktop/menu.
 func runUninstallMenu(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("uninstall-menu", flag.ContinueOnError)
 	fs.SetOutput(stderr)

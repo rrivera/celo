@@ -27,9 +27,10 @@ builds:
     flags:
       - -trimpath
     ldflags:
-      - -s -w -H=windowsgui -X main.version={{.Version}}
+      - -s -w -X main.version={{.Version}}{{- if eq .Os "windows" }} -H=windowsgui{{- end }}
     mod_timestamp: "{{ .CommitTimestamp }}"
     goos:
+      - linux
       - windows
     goarch:
       - amd64
@@ -53,6 +54,7 @@ nfpms:
     package_name: celo
     ids:
       - celo
+      - celo-menu
     formats:
       - deb
     bindir: /usr/bin
@@ -62,6 +64,9 @@ nfpms:
     license: MIT
     section: utils
     priority: optional
+    suggests:
+      - zenity
+      - kdialog
     contents:
       - src: LICENSE
         dst: /usr/share/doc/celo/copyright
