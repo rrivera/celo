@@ -6,10 +6,10 @@ Celo is a cross-platform Go library and CLI for **streaming authenticated file e
 
 ## Modes & Trade-Offs
 
-| Mode | Default Ext | Algorithm | Memory / Speed | Best For |
-|---|---|---|---|---|
-| **Encrypt / Decrypt** | `.celo` | Chunked **AES-256-GCM** (64 KiB STREAM chunks, Argon2id or HKDF-SHA256, authenticated header) | Constant ~128 KiB RAM; disk-speed streaming | True confidentiality and tamper detection for any file size |
-| **Obfuscate / Unobfuscate** | `.celob` | In-place sparse **AES-256-CTR** (first 1 MiB + last 64 KiB + 4 KiB every 16 MiB) + 160-byte HMAC-authenticated footer | **Milliseconds** even on 10+ GB files; ~0 extra disk space | Quickly hiding large media/archives from OS thumbnails, previews, indexers, and casual browsing *(leaves interior gaps plaintext; not a substitute for full encryption)* |
+| Mode                        | Default Ext | Algorithm                                                                                                             | Memory / Speed                                             | Best For                                                                                                                                                                 |
+| --------------------------- | ----------- | --------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **Encrypt / Decrypt**       | `.celo`     | Chunked **AES-256-GCM** (64 KiB STREAM chunks, Argon2id or HKDF-SHA256, authenticated header)                         | Constant ~128 KiB RAM; disk-speed streaming                | True confidentiality and tamper detection for any file size                                                                                                              |
+| **Obfuscate / Unobfuscate** | `.celob`    | In-place sparse **AES-256-CTR** (first 1 MiB + last 64 KiB + 4 KiB every 16 MiB) + 160-byte HMAC-authenticated footer | **Milliseconds** even on 10+ GB files; ~0 extra disk space | Quickly hiding large media/archives from OS thumbnails, previews, indexers, and casual browsing _(leaves interior gaps plaintext; not a substitute for full encryption)_ |
 
 ---
 
@@ -80,18 +80,18 @@ celo u movie.mp4.celob
 
 ### Common Flags
 
-| Flag | Commands | Purpose |
-|---|---|---|
-| `-key <path>` | `e`, `d`, `o`, `u` | Use a specific keyfile |
-| `-phrase` | `e`, `d`, `o`, `u` | Prompt for a passphrase (overrides `CELO_KEY_FILE`) |
-| `-phrase-env <var>` | `e`, `d`, `o`, `u` | Read passphrase from an environment variable |
-| `-nc` | `e`, `o` | Skip passphrase confirmation prompt |
-| `-ow` | `e`, `d`, `o`, `u`, `k` | Overwrite an existing output file |
-| `-rm-source` | `e`, `d` | Delete the source file after a successful write |
-| `-ext <ext>` | `e`, `d`, `o`, `u` | Custom extension (`-ext ""` edits in-place) |
-| `-exclude <glob>` | `e`, `d`, `o`, `u` | Skip matching filenames |
-| `-o <path>` | `keygen` (`k`) | Output path for the new keyfile (default `celo.key`) |
-| `-bin <path>` | `install-menu` | Explicit path to `celo-menu.exe` |
+| Flag                | Commands                | Purpose                                              |
+| ------------------- | ----------------------- | ---------------------------------------------------- |
+| `-key <path>`       | `e`, `d`, `o`, `u`      | Use a specific keyfile                               |
+| `-phrase`           | `e`, `d`, `o`, `u`      | Prompt for a passphrase (overrides `CELO_KEY_FILE`)  |
+| `-phrase-env <var>` | `e`, `d`, `o`, `u`      | Read passphrase from an environment variable         |
+| `-nc`               | `e`, `o`                | Skip passphrase confirmation prompt                  |
+| `-ow`               | `e`, `d`, `o`, `u`, `k` | Overwrite an existing output file                    |
+| `-rm-source`        | `e`, `d`                | Delete the source file after a successful write      |
+| `-ext <ext>`        | `e`, `d`, `o`, `u`      | Custom extension (`-ext ""` edits in-place)          |
+| `-exclude <glob>`   | `e`, `d`, `o`, `u`      | Skip matching filenames                              |
+| `-o <path>`         | `keygen` (`k`)          | Output path for the new keyfile (default `celo.key`) |
+| `-bin <path>`       | `install-menu`          | Explicit path to `celo-menu.exe`                     |
 
 Run `celo <command> -h` or `celo version` (`v`) for details.
 
@@ -139,6 +139,14 @@ make fmt        # or: gofmt -w -s .
 # Run full verification (gofmt check, go vet, race tests, dependency check, cross-builds)
 make verify
 ```
+
+---
+
+## Celo: Name origin
+
+_Celo_ comes from the Latin verb _**cēlō**_, verb meaning _to hide, to conceal, to keep secret, or to disguise_
+
+> [latin-dictionary: celo](http://www.latin-dictionary.net/search/latin/celo)
 
 ---
 

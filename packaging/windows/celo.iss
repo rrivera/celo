@@ -59,7 +59,8 @@ SolidCompression=yes
 WizardStyle=modern
 OutputDir={#OutDir}
 OutputBaseFilename=celo-setup-{#AppVersion}-windows-{#Arch}
-UninstallDisplayIcon={app}\celo.exe
+SetupIconFile=assets\celo.ico
+UninstallDisplayIcon={app}\celo.ico
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -72,22 +73,25 @@ Name: "fileassoc"; Description: "Associate .celo and .celob files with Celo (dou
 [Files]
 Source: "{#BinDir}\celo.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BinDir}\celo-menu.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "assets\celo.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "README.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Registry]
-; Belt-and-suspenders cleanup for the Explorer context menu on uninstall
+; Belt-and-suspenders cleanup for the Explorer context menu on uninstall,
+; plus the Celo icon on the right-click submenu when enabled.
 Root: HKCU; Subkey: "Software\Classes\*\shell\Celo"; Flags: dontcreatekey uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\*\shell\Celo"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\celo.ico"; Tasks: contextmenu
 
 ; Optional .celo / .celob file associations
 Root: HKCU; Subkey: "Software\Classes\.celo"; ValueType: string; ValueName: ""; ValueData: "Celo.EncryptedFile"; Tasks: fileassoc; Flags: uninsdeletevalue uninsdeletekeyifempty
 Root: HKCU; Subkey: "Software\Classes\Celo.EncryptedFile"; ValueType: string; ValueName: ""; ValueData: "Celo Encrypted File"; Tasks: fileassoc; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\Classes\Celo.EncryptedFile\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\celo.exe"",0"; Tasks: fileassoc; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Celo.EncryptedFile\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\celo.ico"",0"; Tasks: fileassoc; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\Celo.EncryptedFile\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\celo-menu.exe"" decrypt -- ""%1"""; Tasks: fileassoc; Flags: uninsdeletekey
 
 Root: HKCU; Subkey: "Software\Classes\.celob"; ValueType: string; ValueName: ""; ValueData: "Celo.ObfuscatedFile"; Tasks: fileassoc; Flags: uninsdeletevalue uninsdeletekeyifempty
 Root: HKCU; Subkey: "Software\Classes\Celo.ObfuscatedFile"; ValueType: string; ValueName: ""; ValueData: "Celo Obfuscated File"; Tasks: fileassoc; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\Classes\Celo.ObfuscatedFile\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\celo.exe"",0"; Tasks: fileassoc; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Celo.ObfuscatedFile\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\celo.ico"",0"; Tasks: fileassoc; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\Celo.ObfuscatedFile\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\celo-menu.exe"" unobfuscate -- ""%1"""; Tasks: fileassoc; Flags: uninsdeletekey
 
 [Run]
