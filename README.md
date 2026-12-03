@@ -10,7 +10,7 @@
   <a href="go.mod"><img src="https://img.shields.io/github/go-mod/go-version/rrivera/celo" alt="Go Version" /></a>
 </p>
 
-Celo is a cross-platform Go library and CLI for **streaming authenticated file encryption** (`.celo`) and **sub-second in-place sparse obfuscation** (`.celob`) for large (>1 GB) files, with support for passphrases, portable saved keyfiles, and Linux/Windows right-click context menus.
+Celo is a cross-platform Go library and CLI for **streaming authenticated file encryption** (`.celo`) and **sub-second in-place sparse obfuscation** (`.celob`) for large files, with support for passphrases, portable saved keyfiles, and Linux/Windows right-click context menus.
 
 ---
 
@@ -41,6 +41,24 @@ On Windows, compile both `celo.exe` and the GUI-subsystem right-click helper `ce
 ```powershell
 go build -o celo.exe ./cmd/celo
 go build -ldflags="-H=windowsgui" -o celo-menu.exe ./cmd/celo-menu
+```
+
+### Desktop GUI (`celo-ui`)
+
+A cross-platform GPUI desktop app lives in `ui/` (requires Rust and the `celo` CLI binary on `PATH` or next to `celo-ui`):
+
+```bash
+cargo run --manifest-path ui/Cargo.toml
+```
+
+<p align="center">
+  <img src="assets/celo_ss.png" alt="Celo Desktop GUI" width="580" />
+</p>
+
+On Debian/Ubuntu, `celo` (CLI + right-click context menu) and `celo-ui` (desktop GUI + launcher icon) are packaged as separate `.deb` files:
+
+```bash
+sudo apt install ./celo_*_amd64.deb ./celo-ui_*_amd64.deb
 ```
 
 ---
@@ -160,4 +178,4 @@ _Celo_ comes from the Latin verb _**cēlō**_, verb meaning _to hide, to conceal
 
 ---
 
-MIT License — © Celo authors
+MIT License — © Ruben Rivera

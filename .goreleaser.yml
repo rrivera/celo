@@ -59,7 +59,7 @@ nfpms:
       - deb
     bindir: /usr/bin
     homepage: https://github.com/rrivera/celo
-    maintainer: Celo authors
+    maintainer: Ruben Rivera
     description: Streaming authenticated file encryption (.celo) and sparse obfuscation (.celob)
     license: MIT
     section: utils

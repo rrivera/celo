@@ -38,7 +38,7 @@ AppName=Celo
 AppVersion={#AppVersion}
 AppVerName=Celo {#AppVersion}
 VersionInfoVersion={#AppNumericVersion}
-AppPublisher=Celo authors
+AppPublisher=Ruben Rivera
 AppPublisherURL=https://github.com/rrivera/celo
 AppSupportURL=https://github.com/rrivera/celo/issues
 AppUpdatesURL=https://github.com/rrivera/celo/releases
@@ -69,13 +69,19 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "addtopath"; Description: "Add Celo to your user PATH (recommended)"; Flags: checkedonce
 Name: "contextmenu"; Description: "Add Celo to Windows Explorer right-click menu"; Flags: checkedonce
 Name: "fileassoc"; Description: "Associate .celo and .celob files with Celo (double-click to decrypt/unobfuscate)"; Flags: unchecked
+Name: "desktopicon"; Description: "Create a desktop shortcut for Celo"; Flags: unchecked
 
 [Files]
 Source: "{#BinDir}\celo.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BinDir}\celo-menu.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BinDir}\celo-ui.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "assets\celo.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "README.md"; DestDir: "{app}"; Flags: ignoreversion
+
+[Icons]
+Name: "{autoprograms}\Celo"; Filename: "{app}\celo-ui.exe"; IconFilename: "{app}\celo.ico"
+Name: "{autodesktop}\Celo"; Filename: "{app}\celo-ui.exe"; IconFilename: "{app}\celo.ico"; Tasks: desktopicon
 
 [Registry]
 ; Belt-and-suspenders cleanup for the Explorer context menu on uninstall,

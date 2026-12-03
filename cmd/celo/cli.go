@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 
 	"github.com/rrivera/celo"
@@ -65,6 +66,8 @@ func Run(ctx context.Context, args []string, env func(string) string, stdout, st
 		return runInstallMenu(rest, stdout, stderr)
 	case "uninstall-menu":
 		return runUninstallMenu(rest, stdout, stderr)
+	case "worker":
+		return runWorker(ctx, rest, env, os.Stdin, stdout, stderr)
 	default:
 		_, _ = fmt.Fprintf(stderr, "unknown command: %s\n\n%s", cmd, usageText)
 		return 2
