@@ -10,7 +10,32 @@
   <a href="go.mod"><img src="https://img.shields.io/github/go-mod/go-version/rrivera/celo" alt="Go Version" /></a>
 </p>
 
-Celo is a cross-platform Go library and CLI for **streaming authenticated file encryption** (`.celo`) and **sub-second in-place sparse obfuscation** (`.celob`) for large (>1 GB) files, with support for passphrases, portable saved keyfiles, and Linux/Windows right-click context menus.
+Celo is a cross-platform Go library and CLI for **file encryption** (`.celo`) and **sub-second in-place obfuscation** (`.celob`) for large files,
+with support for user defined passphrases, portable saved keyfiles, and optional cross-platform GUI.
+
+Celo aims to provide an extremely friendly approach for users to encrypt or obfuscate arbitrary files without deep cryptography knowledge,
+offering two ways to protect files depending on your goal:
+
+- Encryption: provides full confidentiality and tamper detection for files and streams of any size, producing .celo outputs and requiring either a
+  user-defined passphrase for key derivation or a reusable keyfile.
+- Obfuscation: encrypts files using a randomly generated key stored inside the output .celob file. Useful for hiding content from previews,
+  thumbnails, and casual browsing almost instantly without duplicating the file on disk. It trades full confidentiality for speed and convenience,
+  removing the need to remember a phrase or manage keys. Note that while the output file is technically encrypted, the key is stored alongside it,
+  making it fairly easy for a third party to decrypt. Prefer encryption if the intention is full confidentiality.
+
+For large files, obfuscation only scrambles the start, the end, and small slices throughout the middle so it finishes almost immediately without
+rewriting the entire file. If you want extra control, obfuscation can also require a passphrase or keyfile instead of storing the key inside the file.
+
+## Celo limitations and acknowledgements
+
+- While based on well-known and strong cryptography algorithms, it is not the tool to encrypt important secrets from a server or service. While `celo`
+  is a Go library that can be imported from any Go program, there are better alternatives for encrypting server side data. Celo shines as a personal
+  tool.
+- Celo derives a key from a passworld/phrase through Argon2id, it is susceptible to brute force or dictionary attacks and its strength fully depends
+  on the chosen secret phrase (see Technical Details section).
+
+Personally, this tool has allowed me to backup any kind of personal files in popular services (Drive, iCloud, etc) with peace of mind. I don't use it
+as a way to protect state secrets, but as a way to protect secrets from untrusted third-parties.
 
 ---
 
@@ -41,6 +66,24 @@ On Windows, compile both `celo.exe` and the GUI-subsystem right-click helper `ce
 ```powershell
 go build -o celo.exe ./cmd/celo
 go build -ldflags="-H=windowsgui" -o celo-menu.exe ./cmd/celo-menu
+```
+
+### Desktop GUI (`celo-ui`)
+
+A cross-platform GPUI desktop app lives in `ui/` (requires Rust and the `celo` CLI binary on `PATH` or next to `celo-ui`):
+
+```bash
+cargo run --manifest-path ui/Cargo.toml
+```
+
+<p align="center">
+  <img src="assets/celo_ss.png" alt="Celo Desktop GUI" width="580" />
+</p>
+
+On Debian/Ubuntu, `celo` (CLI + right-click context menu) and `celo-ui` (desktop GUI + launcher icon) are packaged as separate `.deb` files:
+
+```bash
+sudo apt install ./celo_*_amd64.deb ./celo-ui_*_amd64.deb
 ```
 
 ---
@@ -160,4 +203,44 @@ _Celo_ comes from the Latin verb _**cēlō**_, verb meaning _to hide, to conceal
 
 ---
 
-MIT License — © Celo authors
+## Technical Details
+
+Celo is **well-protected against brute-force hardware acceleration relative to other passphrase-based tools**, but,
+like all offline file encryption formats (age, GPG, VeraCrypt, 7-Zip) its real-world resistance depends on
+**passphrase entropy**. An attacker with a copy of the `.celo` or `.celob` file can guess offline without rate
+limits or lockouts.
+
+### 1. What Celo Does Under the Hood
+
+- **Memory-hard KDF (Argon2id):** Passphrase mode runs **Argon2id**:
+  - `Time = 3` passes, `MemoryKiB = 65536` (**64 MiB RAM per guess**), `Threads = 4`.
+  - Pass 1 uses data-independent addressing (side-channel resistant) and passes 2–3 use data-dependent addressing
+    (time-memory trade-off resistant, punishing attackers who try to use less RAM).
+- **Per-file 256-bit random salt:** Every encryption or keyed obfuscation generates a fresh 32-byte `crypto/rand`
+  salt and derives separate encryption and MAC subkeys via domain-separated HKDF-SHA256.
+  - **Impact:** Precomputed rainbow tables are useless, and attacking `N` files requires `N×` the work.
+- **Fast candidate rejection via `HeaderMAC` / `FooterMAC`:** The 104-byte `.celo` header includes a 32-byte
+  key-committing HMAC-SHA256. An attacker only needs those 104 bytes (not the rest of a multi-GB file) to test
+  guesses — **however**, Argon2id accounts for >99.999% of each guess's cost, so chunk size does not meaningfully
+  change brute-force speed.
+
+### 2. Practical Brute-Force Speeds Against Celo's Default KDF
+
+Because each parallel guess needs **64 MiB of high-bandwidth memory**, GPUs and ASICs are bottlenecked by VRAM
+capacity and memory bandwidth rather than raw ALU cores (e.g., a 24 GB RTX 4090 can only hold ~384 concurrent 64 MiB
+lanes in VRAM):
+
+- **1 high-end GPU (e.g., RTX 4090):** roughly **400–900 guesses/sec** (vs. tens of billions/sec against unsalted SHA-256).
+- **8-GPU cracking rig:** roughly **3,000–7,000 guesses/sec** (~300M–600M guesses/day).
+
+| Secret Type                                         | Entropy                          | Time on 1 High-End GPU | Time on 8-GPU Rig  | Susceptibility                                        |
+| --------------------------------------------------- | -------------------------------- | ---------------------- | ------------------ | ----------------------------------------------------- |
+| Common password / word + digits (`Summer2026!`)     | < 35 bits (in wordlists + rules) | Seconds to hours       | Seconds to minutes | **High** — cracked quickly by dictionary/rule attacks |
+| 8 random alphanumeric chars                         | ~47 bits                         | ~6–12 years            | ~9–18 months       | **Moderate** — within reach of funded GPU clusters    |
+| 4 random Diceware words                             | ~52 bits                         | ~100+ years            | ~15–25 years       | **Low** against opportunistic attackers               |
+| **5–6 random Diceware words** (or 14+ random chars) | **64–77+ bits**                  | **> 500,000 years**    | **> 60,000 years** | **Practically immune** (to this day)                  |
+| **`celo keygen` `.key` file** (`KeyModeKeyFile`)    | **256 bits** (`crypto/rand`)     | Infeasible             | Infeasible         | **Immune** to brute force (to this day)               |
+
+---
+
+MIT License — © Ruben Rivera

@@ -330,12 +330,26 @@ func GlobFiles(patterns []string, exclude string) ([]string, error) {
 	return out, nil
 }
 
-// matchExclude matches pattern against path's base filename when pattern
-// contains no path separator, or against the full path otherwise.
+// matchExclude matches one or more comma-separated glob patterns against
+// path's base filename when a sub-pattern contains no path separator, or
+// against the full path otherwise.
 func matchExclude(pattern, path string) (bool, error) {
-	target := path
-	if !strings.ContainsRune(pattern, filepath.Separator) && !strings.ContainsRune(pattern, '/') {
-		target = filepath.Base(path)
+	for raw := range strings.SplitSeq(pattern, ",") {
+		sub := strings.TrimSpace(raw)
+		if sub == "" {
+			continue
+		}
+		target := path
+		if !strings.ContainsRune(sub, filepath.Separator) && !strings.ContainsRune(sub, '/') {
+			target = filepath.Base(path)
+		}
+		matched, err := filepath.Match(sub, target)
+		if err != nil {
+			return false, err
+		}
+		if matched {
+			return true, nil
+		}
 	}
-	return filepath.Match(pattern, target)
+	return false, nil
 }

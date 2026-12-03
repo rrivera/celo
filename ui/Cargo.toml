@@ -1,0 +1,26 @@
+[package]
+name = "celo-ui"
+version = "0.1.0"
+edition = "2024"
+description = "Cross-platform GPUI desktop interface for Celo"
+authors = ["Ruben Rivera"]
+license = "MIT"
+publish = false
+
+[dependencies]
+anyhow = "1"
+gpui-kit = "0.11.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+which = "7"
+zeroize = "1"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[dev-dependencies]
+gpui-kit = { version = "0.11.0", features = ["test-support"] }
+tempfile = "3"
+
+[profile.release]
+strip = "symbols"

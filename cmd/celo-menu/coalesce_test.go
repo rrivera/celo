@@ -13,6 +13,10 @@ import (
 	"time"
 )
 
+// testPipeHub emulates a single-owner named pipe over loopback TCP (127.0.0.1:0).
+// Loopback TCP avoids Windows' 108-byte UNIX_PATH_MAX limit on t.TempDir()
+// paths and avoids unbuffered net.Pipe() write races when json.Decoder closes
+// immediately after reading a JSON array before the trailing newline is flushed.
 type testPipeHub struct {
 	mu           sync.Mutex
 	active       net.Listener
@@ -21,10 +25,12 @@ type testPipeHub struct {
 	listened     chan struct{}
 }
 
+// newTestPipeHub creates a loopback IPC hub with a readiness signal channel.
 func newTestPipeHub() *testPipeHub {
 	return &testPipeHub{listened: make(chan struct{})}
 }
 
+// transport returns a PipeTransport wired to this hub's listen and dial methods.
 func (h *testPipeHub) transport() PipeTransport {
 	return PipeTransport{
 		Listen: h.listen,
@@ -32,6 +38,7 @@ func (h *testPipeHub) transport() PipeTransport {
 	}
 }
 
+// listen binds an ephemeral loopback listener if no active primary owns the hub.
 func (h *testPipeHub) listen(_ string) (net.Listener, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -49,6 +56,7 @@ func (h *testPipeHub) listen(_ string) (net.Listener, error) {
 	return wrapped, nil
 }
 
+// dial connects to the active primary listener, returning os.ErrNotExist if none is bound.
 func (h *testPipeHub) dial(_ string, timeout time.Duration) (net.Conn, error) {
 	h.mu.Lock()
 	active := h.active
@@ -60,6 +68,7 @@ func (h *testPipeHub) dial(_ string, timeout time.Duration) (net.Conn, error) {
 	return net.DialTimeout("tcp", addr, timeout)
 }
 
+// hubListener clears the hub's active slot when the primary closes its listener.
 type hubListener struct {
 	net.Listener
 	hub       *testPipeHub
