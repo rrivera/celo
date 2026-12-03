@@ -1637,10 +1637,12 @@ impl CeloApp {
                     )
                     .child(
                         Collapsible::new()
+                            .w_full()
                             .open(self.advanced_open)
                             .motion_id("advanced-collapsible")
                             .content(
                                 div()
+                                    .w_full()
                                     .p_2p5()
                                     .rounded_md()
                                     .border_1()
@@ -1666,14 +1668,18 @@ impl CeloApp {
                                     )
                                     .when(self.custom_ext_enabled, |d| {
                                         d.child(
-                                            Input::new(&self.ext_input)
-                                                .id("ext-input")
-                                                .cleanable(true)
-                                                .disabled(self.progress.active),
+                                            div().w_full().child(
+                                                Input::new(&self.ext_input)
+                                                    .id("ext-input")
+                                                    .w_full()
+                                                    .cleanable(true)
+                                                    .disabled(self.progress.active),
+                                            ),
                                         )
                                     })
                                     .child(
                                         div()
+                                            .w_full()
                                             .flex()
                                             .flex_col()
                                             .gap_1()
@@ -1686,6 +1692,7 @@ impl CeloApp {
                                             .child(
                                                 Input::new(&self.exclude_input)
                                                     .id("exclude-input")
+                                                    .w_full()
                                                     .cleanable(true)
                                                     .disabled(self.progress.active),
                                             ),
@@ -1985,7 +1992,7 @@ fn format_bytes(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui_kit::{TestAppContext, WindowOptions, px, size};
+    use gpui_kit::{TestAppContext, WindowOptions, px, size, test::TestWindowExt as _};
 
     #[gpui_kit::test]
     fn ui_mode_defaults_theme_toggle_and_passphrase_mismatch(cx: &mut TestAppContext) {
@@ -2301,5 +2308,52 @@ mod tests {
                 other => panic!("expected Error banner, got {other:?}"),
             }
         });
+    }
+
+    #[gpui_kit::test]
+    fn ui_custom_ext_input_matches_full_width_of_advanced_drawer(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.update(|cx| theme::apply_celo_theme(ThemeMode::Dark, cx));
+
+        let (handle, view) = cx
+            .update(|cx| {
+                gpui_kit::open_window(
+                    WindowOptions {
+                        window_bounds: Some(gpui_kit::WindowBounds::Windowed(
+                            gpui_kit::Bounds::centered(None, size(px(580.), px(720.)), cx),
+                        )),
+                        ..Default::default()
+                    },
+                    cx,
+                    |window, cx| cx.new(|cx| CeloApp::new(window, cx)),
+                )
+            })
+            .expect("open test window");
+
+        view.update(cx, |app, cx| {
+            app.advanced_open = true;
+            app.custom_ext_enabled = true;
+            cx.notify();
+        });
+
+        cx.update_window(handle, |_, window, cx| {
+            // Render multiple frames so Collapsible's MotionReveal spring settles.
+            for _ in 0..10 {
+                window.render_frame(cx);
+            }
+            let ext_bounds = window.find("ext-input").bounds();
+            let exclude_bounds = window.find("exclude-input").bounds();
+            assert!(
+                ext_bounds.size.width >= px(500.),
+                "ext-input should span full drawer width (>=500px in 580px window): ext={ext_bounds:?}, exclude={exclude_bounds:?}"
+            );
+            assert!(
+                (ext_bounds.size.width - exclude_bounds.size.width).abs() < px(2.),
+                "ext-input width ({:?}) should match exclude-input width ({:?})",
+                ext_bounds.size.width,
+                exclude_bounds.size.width
+            );
+        })
+        .unwrap();
     }
 }
