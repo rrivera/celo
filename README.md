@@ -1,4 +1,14 @@
-# Celo
+<p align="center">
+  <img src="assets/celo-128.png" alt="Celo logo" width="88" height="88" />
+</p>
+
+<h1 align="center">Celo</h1>
+
+<p align="center">
+  <a href="https://github.com/rrivera/celo/actions/workflows/ci.yml"><img src="https://github.com/rrivera/celo/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://pkg.go.dev/github.com/rrivera/celo"><img src="https://pkg.go.dev/badge/github.com/rrivera/celo.svg" alt="Go Reference" /></a>
+  <a href="go.mod"><img src="https://img.shields.io/github/go-mod/go-version/rrivera/celo" alt="Go Version" /></a>
+</p>
 
 Celo is a cross-platform Go library and CLI for **streaming authenticated file encryption** (`.celo`) and **sub-second in-place sparse obfuscation** (`.celob`) for large (>1 GB) files, with support for passphrases, portable saved keyfiles, and Linux/Windows right-click context menus.
 
