@@ -16,14 +16,18 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
+	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/rrivera/celo"
@@ -49,9 +53,9 @@ type workerRequest struct {
 	// Files holds the input file paths or glob patterns for file operations.
 	Files []string `json:"files,omitempty"`
 	// Credential specifies how encryption/decryption keys are derived.
-	Credential workerCredential `json:"credential,omitempty"`
+	Credential workerCredential `json:"credential,omitzero"`
 	// Options holds per-operation flags mirroring the human-facing CLI.
-	Options workerOptions `json:"options,omitempty"`
+	Options workerOptions `json:"options,omitzero"`
 }
 
 // workerCredential selects the key source for an operation.
@@ -67,14 +71,14 @@ type workerCredential struct {
 // workerOptions mirrors the CLI flags supported by file, keygen, and menu commands.
 type workerOptions struct {
 	// Overwrite allows replacing an existing destination file.
-	Overwrite bool `json:"overwrite,omitempty"`
+	Overwrite bool `json:"overwrite,omitzero"`
 	// RemoveSource deletes the source file after a successful encrypt/decrypt.
-	RemoveSource bool `json:"remove_source,omitempty"`
+	RemoveSource bool `json:"remove_source,omitzero"`
 	// Ext overrides the default file extension when HasCustomExt is true.
 	Ext string `json:"ext,omitempty"`
 	// HasCustomExt distinguishes an explicit empty Ext (in-place mode) from
 	// an omitted Ext (use default .celo / .celob).
-	HasCustomExt bool `json:"has_custom_ext,omitempty"`
+	HasCustomExt bool `json:"has_custom_ext,omitzero"`
 	// Exclude is an optional glob pattern of filenames to skip.
 	Exclude string `json:"exclude,omitempty"`
 	// OutputPath sets the destination path for "keygen" (defaults to "celo.key").
@@ -107,17 +111,17 @@ type workerEvent struct {
 	// File is the path currently being processed in a "progress" event.
 	File string `json:"file,omitempty"`
 	// FileIndex is the 1-based index of File in the active batch.
-	FileIndex int `json:"file_index,omitempty"`
+	FileIndex int `json:"file_index,omitzero"`
 	// TotalFiles is the total number of files in the batch ("start" / "progress").
-	TotalFiles int `json:"total_files,omitempty"`
+	TotalFiles int `json:"total_files,omitzero"`
 	// FileBytes is the cumulative bytes processed for the current file.
-	FileBytes int64 `json:"file_bytes,omitempty"`
+	FileBytes int64 `json:"file_bytes,omitzero"`
 	// FileTotal is the expected byte length of the current file.
-	FileTotal int64 `json:"file_total,omitempty"`
+	FileTotal int64 `json:"file_total,omitzero"`
 	// OverallBytes is the cumulative bytes processed across the entire batch.
-	OverallBytes int64 `json:"overall_bytes,omitempty"`
+	OverallBytes int64 `json:"overall_bytes,omitzero"`
 	// OverallTotal is the sum of regular input file sizes in the batch.
-	OverallTotal int64 `json:"overall_total,omitempty"`
+	OverallTotal int64 `json:"overall_total,omitzero"`
 	// Input is the source path for a "file_done" event.
 	Input string `json:"input,omitempty"`
 	// Output is the destination path written for a successful "file_done" event.
@@ -127,19 +131,22 @@ type workerEvent struct {
 	// Succeeded lists all output paths produced when "done" is emitted.
 	Succeeded []string `json:"succeeded,omitempty"`
 	// Failed is the count of files that failed in the batch.
-	Failed int `json:"failed,omitempty"`
+	Failed int `json:"failed,omitzero"`
 	// Canceled reports whether the operation stopped due to a cancel request.
-	Canceled bool `json:"canceled,omitempty"`
+	Canceled bool `json:"canceled,omitzero"`
 	// Message carries human-readable status text (used by "error", "version", "keygen").
 	Message string `json:"message,omitempty"`
 	// Targets lists desktop menu integration targets modified by install/uninstall-menu.
 	Targets []string `json:"targets,omitempty"`
 }
 
-// ndjsonEmitter serializes concurrent workerEvent writes onto stdout.
+// ndjsonEmitter serializes concurrent workerEvent writes onto stdout and
+// notifies onError once if the output pipe breaks so active batches cancel
+// cleanly instead of continuing invisibly or terminating mid-write on SIGPIPE.
 type ndjsonEmitter struct {
-	mu  sync.Mutex
-	enc *json.Encoder
+	mu      sync.Mutex
+	enc     *json.Encoder
+	onError func()
 }
 
 // newNDJSONEmitter returns a thread-safe NDJSON writer with HTML escaping
@@ -150,16 +157,35 @@ func newNDJSONEmitter(w io.Writer) *ndjsonEmitter {
 	return &ndjsonEmitter{enc: enc}
 }
 
+// setOnError registers a callback invoked once if encoding to stdout fails.
+func (e *ndjsonEmitter) setOnError(fn func()) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.onError = fn
+}
+
 // emit writes a single JSON line to the underlying writer.
 func (e *ndjsonEmitter) emit(ev workerEvent) {
 	e.mu.Lock()
-	defer e.mu.Unlock()
-	_ = e.enc.Encode(ev)
+	err := e.enc.Encode(ev)
+	var errFn func()
+	if err != nil && e.onError != nil {
+		errFn = e.onError
+		e.onError = nil
+	}
+	e.mu.Unlock()
+	if errFn != nil {
+		errFn()
+	}
 }
 
 // runWorker executes a single request read from stdin and streams NDJSON events
 // to stdout until the requested action completes or is canceled.
 func runWorker(ctx context.Context, args []string, env func(string) string, stdin io.Reader, stdout, _ io.Writer) int {
+	// Ignore SIGPIPE so a closed UI stdout pipe returns EPIPE to emit() rather
+	// than killing the worker mid-operation without running defers or sealing footers.
+	signal.Ignore(syscall.SIGPIPE)
+
 	emit := newNDJSONEmitter(stdout)
 	if len(args) > 0 {
 		emit.emit(workerEvent{Type: "error", Message: fmt.Sprintf("unexpected worker arguments: %v", args)})
@@ -174,12 +200,13 @@ func runWorker(ctx context.Context, args []string, env func(string) string, stdi
 	}
 
 	reader := bufio.NewReaderSize(io.LimitReader(stdin, maxWorkerInputBytes), 64*1024)
-	line, err := reader.ReadBytes('\n')
+	rawLine, err := reader.ReadBytes('\n')
+	defer clear(rawLine)
 	if err != nil && !errors.Is(err, io.EOF) {
 		emit.emit(workerEvent{Type: "error", Message: fmt.Sprintf("read worker request: %v", err)})
 		return 2
 	}
-	line = bytes.TrimSpace(line)
+	line := bytes.TrimSpace(rawLine)
 	if len(line) == 0 {
 		emit.emit(workerEvent{Type: "error", Message: "empty worker request"})
 		return 2
@@ -190,26 +217,30 @@ func runWorker(ctx context.Context, args []string, env func(string) string, stdi
 		emit.emit(workerEvent{Type: "error", Message: fmt.Sprintf("invalid worker request JSON: %v", err)})
 		return 2
 	}
+	clear(rawLine)
 
 	reqCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	emit.setOnError(cancel)
 
 	// Listen for subsequent {"action":"cancel"} control lines on stdin.
 	// Immediate EOF must NOT cancel so single-line piped invocations (e.g. CLI
 	// tests or one-shot callers) complete normally.
 	go func() {
 		for {
-			nextLine, readErr := reader.ReadBytes('\n')
-			nextLine = bytes.TrimSpace(nextLine)
+			nextRaw, readErr := reader.ReadBytes('\n')
+			nextLine := bytes.TrimSpace(nextRaw)
 			if len(nextLine) > 0 {
 				var ctrl struct {
 					Action string `json:"action"`
 				}
 				if json.Unmarshal(nextLine, &ctrl) == nil && ctrl.Action == "cancel" {
+					clear(nextRaw)
 					cancel()
 					return
 				}
 			}
+			clear(nextRaw)
 			if readErr != nil {
 				return
 			}
@@ -317,9 +348,9 @@ func keyModeString(m celo.KeyMode) string {
 
 // workerKeygen writes a new 32-byte Celo v2 keyfile at req.Options.OutputPath.
 func workerKeygen(req workerRequest, emit *ndjsonEmitter) int {
-	outPath := req.Options.OutputPath
-	if outPath == "" {
-		outPath = "celo.key"
+	outPath := cmp.Or(strings.TrimSpace(req.Options.OutputPath), "celo.key")
+	if abs, err := filepath.Abs(outPath); err == nil {
+		outPath = abs
 	}
 	if err := celo.GenerateKeyFile(outPath, req.Options.Overwrite); err != nil {
 		emit.emit(workerEvent{Type: "error", Message: err.Error()})
@@ -525,21 +556,22 @@ func resolveWorkerInputs(rawFiles []string, exclude string, emit *ndjsonEmitter)
 }
 
 // resolveWorkerForwardCredential builds a Credential for encrypt or obfuscate.
-// When mode is empty/"auto", encrypt checks KeyPath -> Phrase -> CELO_KEY_FILE,
-// whereas obfuscate intentionally defaults to keyless (matching CLI behavior).
+// When mode is empty/"auto", explicit KeyPath or Phrase always take precedence;
+// otherwise encrypt falls back to CELO_KEY_FILE -> phrase, while obfuscate
+// intentionally defaults to keyless (ignoring CELO_KEY_FILE unless requested).
 func resolveWorkerForwardCredential(wc workerCredential, defaultMode string, env func(string) string) (celo.Credential, error) {
+	if wc.KeyPath != "" && wc.Phrase != "" {
+		return celo.Credential{}, errors.New("credential phrase and key_path are mutually exclusive")
+	}
+
 	mode := strings.ToLower(strings.TrimSpace(wc.Mode))
 	if mode == "" || mode == "auto" {
-		if defaultMode == "phrase" {
-			if wc.KeyPath != "" {
-				mode = "keyfile"
-			} else if wc.Phrase != "" {
-				mode = "phrase"
-			} else if env("CELO_KEY_FILE") != "" {
-				mode = "keyfile"
-			} else {
-				mode = "phrase"
-			}
+		if wc.KeyPath != "" {
+			mode = "keyfile"
+		} else if wc.Phrase != "" {
+			mode = "phrase"
+		} else if defaultMode == "phrase" && env("CELO_KEY_FILE") != "" {
+			mode = "keyfile"
 		} else {
 			mode = defaultMode
 		}
@@ -547,6 +579,9 @@ func resolveWorkerForwardCredential(wc workerCredential, defaultMode string, env
 
 	switch mode {
 	case "keyless":
+		if defaultMode == "phrase" {
+			return celo.Credential{}, fmt.Errorf("%w: encryption requires passphrase or keyfile", celo.ErrKeyModeMismatch)
+		}
 		return celo.Keyless(), nil
 	case "phrase":
 		if wc.Phrase == "" {
@@ -556,10 +591,7 @@ func resolveWorkerForwardCredential(wc workerCredential, defaultMode string, env
 		defer clear(raw)
 		return celo.FromPhrase(raw)
 	case "keyfile":
-		kp := wc.KeyPath
-		if kp == "" {
-			kp = env("CELO_KEY_FILE")
-		}
+		kp := cmp.Or(wc.KeyPath, env("CELO_KEY_FILE"))
 		if kp == "" {
 			return celo.Credential{}, fmt.Errorf("%w: keyfile path is required", celo.ErrMissingCredential)
 		}
@@ -615,10 +647,7 @@ func resolveWorkerModeCredential(mode celo.KeyMode, wc workerCredential, env fun
 		if reqMode == "phrase" {
 			return celo.Credential{}, fmt.Errorf("%w: file requires keyfile, but passphrase mode was selected", celo.ErrKeyModeMismatch)
 		}
-		kp := wc.KeyPath
-		if kp == "" {
-			kp = env("CELO_KEY_FILE")
-		}
+		kp := cmp.Or(wc.KeyPath, env("CELO_KEY_FILE"))
 		if kp == "" {
 			return celo.Credential{}, fmt.Errorf("%w: keyfile required", celo.ErrMissingCredential)
 		}
@@ -650,7 +679,8 @@ func totalRegularFileBytes(files []string) (int64, []int64) {
 }
 
 // makeWorkerProgressFunc returns a throttled ProgressFunc that emits at most
-// once per workerProgressThrottle while always emitting the final completion update.
+// once per workerProgressThrottle while always emitting the final completion
+// update and scaling sparse byte totals proportionally onto fileSize.
 func makeWorkerProgressFunc(
 	emit *ndjsonEmitter,
 	file string,
@@ -665,11 +695,20 @@ func makeWorkerProgressFunc(
 		if total <= 0 {
 			total = fileSize
 		}
-		now := time.Now()
-		if processed < total && !lastEmit.IsZero() && now.Sub(lastEmit) < workerProgressThrottle {
+		if processed < total && !lastEmit.IsZero() && time.Since(lastEmit) < workerProgressThrottle {
 			return
 		}
-		lastEmit = now
+		lastEmit = time.Now()
+
+		fileContribution := processed
+		if total > 0 && fileSize > 0 && total != fileSize {
+			if processed >= total {
+				fileContribution = fileSize
+			} else {
+				fileContribution = min(fileSize, int64((float64(processed)/float64(total))*float64(fileSize)))
+			}
+		}
+
 		emit.emit(workerEvent{
 			Type:         "progress",
 			File:         file,
@@ -677,7 +716,7 @@ func makeWorkerProgressFunc(
 			TotalFiles:   totalFiles,
 			FileBytes:    processed,
 			FileTotal:    total,
-			OverallBytes: priorBytes + processed,
+			OverallBytes: priorBytes + fileContribution,
 			OverallTotal: overallTotal,
 		})
 	}

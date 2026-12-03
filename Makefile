@@ -1,4 +1,4 @@
-.PHONY: fmt fmt-check vet test deps-check build-all verify
+.PHONY: fmt fmt-check vet test deps-check build-all verify verify-ui
 
 fmt:
 	gofmt -w -s .
@@ -41,3 +41,8 @@ build-all:
 	done
 
 verify: fmt-check vet test deps-check build-all
+
+verify-ui:
+	cargo fmt --manifest-path ui/Cargo.toml -- --check
+	cargo clippy --locked --manifest-path ui/Cargo.toml --all-targets -- -D warnings
+	cargo test --locked --manifest-path ui/Cargo.toml

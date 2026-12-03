@@ -5,6 +5,7 @@
 //! streaming NDJSON [`crate::protocol::WorkerEvent`]s back to the UI, and sending graceful
 //! cancellation commands.
 
+use std::ffi::{OsStr, OsString};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -21,37 +22,74 @@ use crate::protocol::{WorkerEvent, WorkerRequest};
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// Normalizes an explicit binary path to an absolute regular-file path without
+/// adding Windows `\\?\` verbatim prefixes.
+fn normalize_regular_file(path: &Path) -> Option<PathBuf> {
+    if !path.is_file() {
+        return None;
+    }
+    if path.is_absolute() {
+        Some(path.to_path_buf())
+    } else {
+        std::env::current_dir().ok().map(|cwd| cwd.join(path))
+    }
+}
+
 /// Resolves the `celo` backend binary in precedence order:
 /// 1. Explicit UI override path (if provided and exists on disk)
 /// 2. Sibling `celo` / `celo.exe` next to the running `celo-ui` executable
 /// 3. `CELO_BIN` environment variable
-/// 4. `$PATH` lookup via `which`
+/// 4. Absolute directories in `$PATH` via `which` (skipping empty or relative
+///    `PATH` entries so an untrusted working directory cannot hijack execution)
 pub fn resolve_celo_binary(override_path: Option<&Path>) -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok();
+    let celo_env = std::env::var_os("CELO_BIN");
+    let path_env = std::env::var_os("PATH");
+    resolve_celo_binary_with(
+        override_path,
+        exe.as_deref(),
+        celo_env.as_deref(),
+        path_env.as_deref(),
+    )
+}
+
+pub(crate) fn resolve_celo_binary_with(
+    override_path: Option<&Path>,
+    current_exe: Option<&Path>,
+    celo_bin_env: Option<&OsStr>,
+    path_env: Option<&OsStr>,
+) -> Option<PathBuf> {
     if let Some(p) = override_path
-        && p.is_file()
+        && let Some(norm) = normalize_regular_file(p)
     {
-        return Some(p.to_path_buf());
+        return Some(norm);
     }
 
     let bin_name = if cfg!(windows) { "celo.exe" } else { "celo" };
 
-    if let Ok(exe) = std::env::current_exe()
+    if let Some(exe) = current_exe
         && let Some(dir) = exe.parent()
+        && let Some(sibling) = normalize_regular_file(&dir.join(bin_name))
     {
-        let sibling = dir.join(bin_name);
-        if sibling.is_file() {
-            return Some(sibling);
-        }
+        return Some(sibling);
     }
 
-    if let Ok(env_bin) = std::env::var("CELO_BIN") {
-        let p = PathBuf::from(env_bin);
-        if p.is_file() {
-            return Some(p);
-        }
+    if let Some(env_bin) = celo_bin_env
+        && !env_bin.is_empty()
+        && let Some(norm) = normalize_regular_file(Path::new(env_bin))
+    {
+        return Some(norm);
     }
 
-    which::which(bin_name).ok()
+    let path_raw = path_env?;
+    let abs_dirs: Vec<PathBuf> = std::env::split_paths(path_raw)
+        .filter(|d| !d.as_os_str().is_empty() && d.is_absolute())
+        .collect();
+    if abs_dirs.is_empty() {
+        return None;
+    }
+    let sanitized_path: OsString = std::env::join_paths(abs_dirs).ok()?;
+    which::which_in(bin_name, Some(sanitized_path), std::env::temp_dir()).ok()
 }
 
 /// Handle to a running `celo worker` subprocess, used to request graceful
@@ -108,13 +146,15 @@ pub fn spawn_worker(
         .take()
         .context("failed to open worker stderr")?;
 
-    // Serialize into Zeroizing<String> so any passphrase in the JSON buffer is
-    // wiped from memory as soon as it is written to the pipe.
-    let mut payload = Zeroizing::new(serde_json::to_string(&request)?);
-    payload.push('\n');
+    // Serialize into Zeroizing<String> without mutating/reallocating it afterwards
+    // so no prior passphrase buffer can be dropped unzeroized on growth.
+    let payload = Zeroizing::new(serde_json::to_string(&request)?);
     stdin
         .write_all(payload.as_bytes())
         .context("failed to write worker request")?;
+    stdin
+        .write_all(b"\n")
+        .context("failed to write worker request newline")?;
     stdin.flush().context("failed to flush worker request")?;
 
     // Keep stdin open until the worker finishes so WorkerHandle::cancel() can
@@ -210,17 +250,22 @@ mod tests {
     use crate::protocol::{CredentialInput, CredentialMode, FileKind, KeyMode, WorkerOptions};
     use std::sync::OnceLock;
 
-    /// Builds `./cmd/celo` once per test binary invocation so backend tests
-    /// exercise the real Go worker protocol end-to-end.
-    fn test_celo_bin() -> &'static PathBuf {
-        static BIN: OnceLock<PathBuf> = OnceLock::new();
-        BIN.get_or_init(|| {
+    /// Builds `./cmd/celo` once per test binary invocation into an isolated
+    /// `0700` temporary directory so backend tests exercise the real Go worker
+    /// protocol end-to-end without `/tmp` collisions or hijacking risks.
+    fn test_celo_bin() -> &'static Path {
+        static BIN: OnceLock<(tempfile::TempDir, PathBuf)> = OnceLock::new();
+        &BIN.get_or_init(|| {
             let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
                 .parent()
                 .expect("repo root");
-            let out_dir = std::env::temp_dir().join("celo-ui-test-bin");
-            std::fs::create_dir_all(&out_dir).expect("create temp bin dir");
-            let bin_path = out_dir.join(if cfg!(windows) { "celo.exe" } else { "celo" });
+            let temp_dir = tempfile::Builder::new()
+                .prefix("celo-ui-test-")
+                .tempdir()
+                .expect("create isolated temp bin dir");
+            let bin_path = temp_dir
+                .path()
+                .join(if cfg!(windows) { "celo.exe" } else { "celo" });
 
             let status = Command::new("go")
                 .current_dir(repo_root)
@@ -230,8 +275,9 @@ mod tests {
                 .status()
                 .expect("run go build ./cmd/celo");
             assert!(status.success(), "go build ./cmd/celo failed: {status}");
-            bin_path
+            (temp_dir, bin_path)
         })
+        .1
     }
 
     fn collect_events(rx: mpsc::Receiver<WorkerEvent>) -> Vec<WorkerEvent> {
@@ -383,5 +429,34 @@ mod tests {
             Some(WorkerEvent::Done { failed: 0, .. })
         ));
         assert_eq!(std::fs::read(&src_path).unwrap(), payload);
+    }
+
+    #[test]
+    fn test_celo_bin_uses_isolated_tempdir_and_rejects_relative_path_entries() {
+        let bin = test_celo_bin();
+        // Must NOT use the fixed world-predictable "celo-ui-test-bin" directory name.
+        assert!(
+            !bin.to_string_lossy().contains("celo-ui-test-bin"),
+            "test_celo_bin used predictable shared dir: {}",
+            bin.display()
+        );
+
+        let fake_cwd = tempfile::tempdir().unwrap();
+        let bin_name = if cfg!(windows) { "celo.exe" } else { "celo" };
+        let fake_rel_bin = fake_cwd.path().join(bin_name);
+        std::fs::copy(bin, &fake_rel_bin).unwrap();
+
+        // Relative and empty PATH segments must never match.
+        let rel_only =
+            std::env::join_paths([Path::new(""), Path::new("."), Path::new("rel")]).unwrap();
+        assert_eq!(
+            resolve_celo_binary_with(None, None, None, Some(&rel_only)),
+            None
+        );
+
+        // Absolute PATH segment resolves cleanly.
+        let with_abs = std::env::join_paths([Path::new("."), fake_cwd.path()]).unwrap();
+        let resolved = resolve_celo_binary_with(None, None, None, Some(&with_abs));
+        assert!(resolved.is_some());
     }
 }

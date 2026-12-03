@@ -146,6 +146,13 @@ impl FileEntry {
     }
 
     fn badge_text(&self) -> String {
+        if self.inspect_error.is_some() && self.key_mode.is_none() {
+            return match self.kind {
+                FileKind::Encrypted => "CELO · Error".into(),
+                FileKind::Obfuscated => "CLOB · Error".into(),
+                _ => "Error".into(),
+            };
+        }
         match (self.kind, self.key_mode) {
             (FileKind::Plain, _) => "Plain".into(),
             (FileKind::Encrypted, Some(KeyMode::Phrase)) => "CELO · Phrase".into(),
@@ -172,10 +179,10 @@ struct RunProgress {
 }
 
 impl RunProgress {
-    /// Computes overall completion percentage in `[0.0, 100.0]`, falling back
-    /// to file count when total byte size is zero (e.g. empty files).
+    /// Computes overall completion percentage clamped to `[0.0, 100.0]`,
+    /// falling back to file count when total byte size is zero (e.g. empty files).
     fn percent(&self) -> f32 {
-        if self.overall_total == 0 {
+        let raw = if self.overall_total == 0 {
             if self.total_files == 0 {
                 0.0
             } else {
@@ -183,7 +190,23 @@ impl RunProgress {
             }
         } else {
             ((self.overall_bytes as f64 / self.overall_total as f64) * 100.0) as f32
-        }
+        };
+        raw.clamp(0.0, 100.0)
+    }
+}
+
+/// Returns a user-writable absolute default destination for `keygen` (`<home>/celo.key`),
+/// falling back to `<cwd>/celo.key` if no home directory environment variable is set.
+fn default_keygen_output_path() -> PathBuf {
+    let base = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::current_dir().ok());
+    match base {
+        Some(dir) => dir.join("celo.key"),
+        None => PathBuf::from("celo.key"),
     }
 }
 
@@ -237,6 +260,7 @@ pub struct CeloApp {
 
     progress: RunProgress,
     active_worker: Option<WorkerHandle>,
+    completed_inputs: Vec<PathBuf>,
     status: Option<StatusBanner>,
     last_generated_key: Option<PathBuf>,
 
@@ -244,10 +268,28 @@ pub struct CeloApp {
     _subscriptions: Vec<Subscription>,
 }
 
+impl Drop for CeloApp {
+    fn drop(&mut self) {
+        if let Some(ref handle) = self.active_worker {
+            handle.cancel();
+        }
+    }
+}
+
 impl CeloApp {
     /// Initializes all input entities, subscribes to input changes for live
     /// validation, resolves the `celo` backend binary, and queries its version.
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::new_with_paths(Vec::new(), window, cx)
+    }
+
+    /// Initializes [`CeloApp`] and optionally queues startup file paths passed
+    /// on the command line (e.g. from desktop launcher `%F` file drops).
+    pub fn new_with_paths(
+        initial_paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let env_key = std::env::var("CELO_KEY_FILE")
             .ok()
             .filter(|s| !s.trim().is_empty());
@@ -279,10 +321,11 @@ impl CeloApp {
             cx.new(|cx| InputState::new(window, cx).placeholder("e.g. celo (empty = in-place)"));
         let exclude_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("e.g. *.tmp, *.log"));
+        let default_keygen = default_keygen_output_path().to_string_lossy().into_owned();
         let keygen_output_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Output keyfile path…")
-                .default_value("celo.key")
+                .default_value(default_keygen)
         });
 
         // Re-render on every keystroke so passphrase mismatch warnings and the
@@ -324,12 +367,24 @@ impl CeloApp {
             advanced_open: false,
             progress: RunProgress::default(),
             active_worker: None,
+            completed_inputs: Vec::new(),
             status: None,
             last_generated_key: None,
             _subscriptions: subs,
         };
         app.fetch_version(cx);
+        if !initial_paths.is_empty() {
+            app.add_paths(initial_paths, cx);
+        }
         app
+    }
+
+    fn default_keyed_cred_mode(&self) -> CredentialMode {
+        if self.env_key_file.is_some() {
+            CredentialMode::Keyfile
+        } else {
+            CredentialMode::Phrase
+        }
     }
 
     /// Switches the active operation tab and adjusts default credential mode
@@ -401,7 +456,7 @@ impl CeloApp {
             return false;
         }
         match self.cred_mode {
-            CredentialMode::Keyless | CredentialMode::Auto => true,
+            CredentialMode::Keyless | CredentialMode::Auto => self.mode.supports_keyless(),
             CredentialMode::Phrase => {
                 let p = self.phrase_input.read(cx).value();
                 if p.is_empty() {
@@ -418,7 +473,8 @@ impl CeloApp {
         }
     }
 
-    /// Queries `celo worker` (`version`) asynchronously for the header tools menu.
+    /// Queries `celo worker` (`version`) asynchronously to verify backend
+    /// compatibility before enabling operations.
     fn fetch_version(&mut self, cx: &mut Context<Self>) {
         let Some(bin) = self.celo_bin.clone() else {
             return;
@@ -429,47 +485,94 @@ impl CeloApp {
             credential: CredentialInput::default(),
             options: WorkerOptions::default(),
         };
-        let Ok((_h, rx)) = backend::spawn_worker(&bin, req) else {
-            return;
+        let (_h, rx) = match backend::spawn_worker(&bin, req) {
+            Ok(pair) => pair,
+            Err(err) => {
+                self.apply_version_probe_result(Err(err.to_string()), cx);
+                return;
+            }
         };
         cx.spawn(async move |this, cx| {
-            let ver = cx
+            let outcome = cx
                 .background_executor()
                 .spawn(async move {
                     for ev in rx {
-                        if let WorkerEvent::Done { message, .. } = ev
-                            && !message.is_empty()
-                        {
-                            return Some(message);
+                        match ev {
+                            WorkerEvent::Done { message, .. } if !message.is_empty() => {
+                                return Ok(message);
+                            }
+                            WorkerEvent::Error { message } => {
+                                return Err(message);
+                            }
+                            _ => {}
                         }
                     }
-                    None
+                    Err("celo binary did not respond to worker version check".into())
                 })
                 .await;
-            if let Some(v) = ver {
-                let _ = this.update(cx, |app, cx| {
-                    app.celo_version = Some(v);
-                    cx.notify();
-                });
-            }
+            let _ = this.update(cx, |app, cx| {
+                app.apply_version_probe_result(outcome, cx);
+            });
         })
         .detach();
     }
 
-    /// Appends unique regular files to the queue and dispatches an async `inspect`
-    /// request to detect `.celo` / `.celob` headers and footers.
+    fn apply_version_probe_result(
+        &mut self,
+        outcome: std::result::Result<String, String>,
+        cx: &mut Context<Self>,
+    ) {
+        match outcome {
+            Ok(ver) => {
+                self.celo_version = Some(ver);
+            }
+            Err(err) => {
+                self.celo_bin = None;
+                self.celo_version = None;
+                self.status = Some(StatusBanner::Error {
+                    title: "Incompatible celo Binary".into(),
+                    details: err,
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    /// Appends unique regular (non-symlink) UTF-8 files to the queue and dispatches
+    /// an async `inspect` request to detect `.celo` / `.celob` headers and footers.
     fn add_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         if paths.is_empty() {
             return;
         }
         let mut added = Vec::new();
+        let mut skipped = 0usize;
         for p in paths {
-            if p.is_file() && !self.files.iter().any(|f| f.path == p) {
-                added.push(p.to_string_lossy().into_owned());
+            let is_regular = std::fs::symlink_metadata(&p)
+                .map(|m| m.file_type().is_file())
+                .unwrap_or(false);
+            if !is_regular {
+                skipped += 1;
+                continue;
+            }
+            let Some(utf8_path) = p.to_str().map(str::to_owned) else {
+                skipped += 1;
+                continue;
+            };
+            if !self.files.iter().any(|f| f.path == p) {
+                added.push(utf8_path);
                 self.files.push(FileEntry::new_pending(p));
             }
         }
         if added.is_empty() {
+            if skipped > 0 {
+                self.status = Some(StatusBanner::Info {
+                    title: "Skipped Unsupported Paths".into(),
+                    details: format!(
+                        "{skipped} item(s) skipped (only regular UTF-8 files are supported; directories and symlinks are ignored)."
+                    ),
+                });
+                cx.notify();
+            }
             return;
         }
         self.status = None;
@@ -488,35 +591,46 @@ impl CeloApp {
             return;
         };
         cx.spawn(async move |this, cx| {
-            let results = cx
+            let outcome = cx
                 .background_executor()
                 .spawn(async move {
                     for ev in rx {
-                        if let WorkerEvent::Inspect { files } = ev {
-                            return Some(files);
+                        match ev {
+                            WorkerEvent::Inspect { files } => return Ok(files),
+                            WorkerEvent::Error { message } => return Err(message),
+                            _ => {}
                         }
                     }
-                    None
+                    Ok(Vec::new())
                 })
                 .await;
 
-            if let Some(inspected) = results {
-                let _ = this.update(cx, |app, cx| {
+            let _ = this.update(cx, |app, cx| match outcome {
+                Ok(inspected) if !inspected.is_empty() => {
                     app.apply_inspect_results(inspected, cx);
-                });
-            }
+                }
+                Ok(_) => {}
+                Err(message) => {
+                    app.status = Some(StatusBanner::Error {
+                        title: "File Inspection Error".into(),
+                        details: message,
+                    });
+                    cx.notify();
+                }
+            });
         })
         .detach();
     }
 
     /// Updates queued entries with `inspect` results and auto-switches the tab
-    /// and credential mode when all queued files uniformly share `.celo` or `.celob`.
+    /// and credential mode across all queued files without ever leaving an
+    /// unsupported `Keyless` credential selected on `Decrypt`.
     fn apply_inspect_results(&mut self, results: Vec<FileInspectResult>, cx: &mut Context<Self>) {
         for r in results {
             if let Some(entry) = self
                 .files
                 .iter_mut()
-                .find(|f| f.path.to_string_lossy() == r.path)
+                .find(|f| f.path.to_str() == Some(r.path.as_str()))
             {
                 entry.kind = r.kind;
                 entry.key_mode = r.key_mode;
@@ -531,24 +645,39 @@ impl CeloApp {
             let all_encrypted = self.files.iter().all(|f| f.kind == FileKind::Encrypted);
             let all_obfuscated = self.files.iter().all(|f| f.kind == FileKind::Obfuscated);
 
+            let has_phrase = self
+                .files
+                .iter()
+                .any(|f| f.key_mode == Some(KeyMode::Phrase));
+            let has_keyfile = self
+                .files
+                .iter()
+                .any(|f| f.key_mode == Some(KeyMode::Keyfile));
+            let all_keyless = self
+                .files
+                .iter()
+                .all(|f| f.key_mode == Some(KeyMode::Keyless));
+
             if all_encrypted {
                 self.mode = AppMode::Decrypt;
-                if let Some(km) = self.files[0].key_mode {
-                    match km {
-                        KeyMode::Phrase => self.cred_mode = CredentialMode::Phrase,
-                        KeyMode::Keyfile => self.cred_mode = CredentialMode::Keyfile,
-                        _ => {}
-                    }
+                if has_phrase {
+                    self.cred_mode = CredentialMode::Phrase;
+                } else if has_keyfile {
+                    self.cred_mode = CredentialMode::Keyfile;
+                } else if matches!(
+                    self.cred_mode,
+                    CredentialMode::Keyless | CredentialMode::Auto
+                ) {
+                    self.cred_mode = self.default_keyed_cred_mode();
                 }
             } else if all_obfuscated {
                 self.mode = AppMode::Unobfuscate;
-                if let Some(km) = self.files[0].key_mode {
-                    match km {
-                        KeyMode::Keyless => self.cred_mode = CredentialMode::Keyless,
-                        KeyMode::Phrase => self.cred_mode = CredentialMode::Phrase,
-                        KeyMode::Keyfile => self.cred_mode = CredentialMode::Keyfile,
-                        KeyMode::Unknown => {}
-                    }
+                if has_phrase {
+                    self.cred_mode = CredentialMode::Phrase;
+                } else if has_keyfile {
+                    self.cred_mode = CredentialMode::Keyfile;
+                } else if all_keyless {
+                    self.cred_mode = CredentialMode::Keyless;
                 }
             }
         }
@@ -595,7 +724,13 @@ impl CeloApp {
     }
 
     fn browse_keygen_output(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let current = self.keygen_output_input.read(cx).value().trim().to_string();
+        let dir = Path::new(&current)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty() && p.is_dir())
+            .map(Path::to_path_buf)
+            .or_else(|| default_keygen_output_path().parent().map(Path::to_path_buf))
+            .unwrap_or_else(|| PathBuf::from("."));
         let rx = cx.prompt_for_new_path(&dir, Some("celo.key"));
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(p))) = rx.await {
@@ -764,6 +899,7 @@ impl CeloApp {
 
         self.status = None;
         self.last_generated_key = None;
+        self.completed_inputs.clear();
         self.progress = RunProgress {
             active: true,
             total_files: if self.mode == AppMode::Keygen {
@@ -792,7 +928,7 @@ impl CeloApp {
     }
 
     /// Signals the active `celo worker` to abort gracefully via stdin.
-    fn cancel_operation(&mut self, cx: &mut Context<Self>) {
+    pub fn cancel_operation(&mut self, cx: &mut Context<Self>) {
         if let Some(ref handle) = self.active_worker {
             handle.cancel();
         }
@@ -872,7 +1008,13 @@ impl CeloApp {
                 output: _,
                 error,
             } => {
-                if !error.is_empty() {
+                if error.is_empty() {
+                    if !input.is_empty() {
+                        self.completed_inputs.push(PathBuf::from(input));
+                    }
+                } else if input.is_empty() {
+                    file_errors.push(error);
+                } else {
                     let name = Path::new(&input)
                         .file_name()
                         .and_then(|n| n.to_str())
@@ -889,6 +1031,11 @@ impl CeloApp {
             } => {
                 self.progress.active = false;
                 self.active_worker = None;
+                if !self.completed_inputs.is_empty() {
+                    self.files
+                        .retain(|entry| !self.completed_inputs.contains(&entry.path));
+                    self.completed_inputs.clear();
+                }
 
                 if canceled {
                     self.status = Some(StatusBanner::Info {
@@ -896,15 +1043,28 @@ impl CeloApp {
                         details: format!("{} completed before cancellation.", succeeded.len()),
                     });
                 } else if failed > 0 {
+                    const MAX_ERROR_LINES: usize = 4;
                     let details = if file_errors.is_empty() {
                         format!("{} succeeded, {} failed.", succeeded.len(), failed)
-                    } else {
+                    } else if file_errors.len() <= MAX_ERROR_LINES {
                         file_errors.join("\n")
+                    } else {
+                        format!(
+                            "{}\n…and {} more error(s)",
+                            file_errors[..MAX_ERROR_LINES].join("\n"),
+                            file_errors.len() - MAX_ERROR_LINES
+                        )
                     };
-                    self.status = Some(StatusBanner::Error {
-                        title: format!("{} Failed ({failed} error(s))", mode.label()),
-                        details,
-                    });
+                    let title = if succeeded.is_empty() {
+                        format!("{} Failed ({failed} error(s))", mode.label())
+                    } else {
+                        format!(
+                            "{} Partial Failure ({} succeeded, {failed} error(s))",
+                            mode.label(),
+                            succeeded.len()
+                        )
+                    };
+                    self.status = Some(StatusBanner::Error { title, details });
                 } else if mode == AppMode::Keygen {
                     if let Some(first) = succeeded.first() {
                         self.last_generated_key = Some(PathBuf::from(first));
@@ -1208,12 +1368,15 @@ impl CeloApp {
                                 .unwrap_or("file")
                                 .to_string();
                             let badge = entry.badge_text();
+                            let has_err = entry.inspect_error.is_some();
+                            let inspect_err = entry.inspect_error.clone();
+                            let badge_fg = if has_err { cx.theme().danger } else { accent };
                             let size_str = format_bytes(entry.size);
                             div()
                                 .id(("file-row", idx))
                                 .flex()
-                                .items_center()
-                                .justify_between()
+                                .flex_col()
+                                .gap_0p5()
                                 .px_2()
                                 .py_1()
                                 .rounded_md()
@@ -1222,43 +1385,69 @@ impl CeloApp {
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap_2()
-                                        .min_w_0()
+                                        .justify_between()
                                         .child(
-                                            div().text_xs().text_color(fg).truncate().child(name),
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .min_w_0()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(fg)
+                                                        .truncate()
+                                                        .child(name),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .px_1p5()
+                                                        .py_0p5()
+                                                        .rounded_sm()
+                                                        .text_xs()
+                                                        .bg(cx.theme().secondary)
+                                                        .text_color(badge_fg)
+                                                        .child(badge),
+                                                ),
                                         )
                                         .child(
                                             div()
-                                                .px_1p5()
-                                                .py_0p5()
-                                                .rounded_sm()
-                                                .text_xs()
-                                                .bg(cx.theme().secondary)
-                                                .text_color(accent)
-                                                .child(badge),
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .flex_shrink_0()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(muted_fg)
+                                                        .child(size_str),
+                                                )
+                                                .child(
+                                                    Button::new(("remove-file", idx))
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .icon(Icon::new(IconName::Close))
+                                                        .disabled(self.progress.active)
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                if idx < this.files.len() {
+                                                                    this.files.remove(idx);
+                                                                    cx.notify();
+                                                                }
+                                                            },
+                                                        )),
+                                                ),
                                         ),
                                 )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .flex_shrink_0()
-                                        .child(div().text_xs().text_color(muted_fg).child(size_str))
-                                        .child(
-                                            Button::new(("remove-file", idx))
-                                                .ghost()
-                                                .xsmall()
-                                                .icon(Icon::new(IconName::Close))
-                                                .disabled(self.progress.active)
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    if idx < this.files.len() {
-                                                        this.files.remove(idx);
-                                                        cx.notify();
-                                                    }
-                                                })),
-                                        ),
-                                )
+                                .when_some(inspect_err, |d, err_msg| {
+                                    d.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().danger)
+                                            .truncate()
+                                            .child(err_msg),
+                                    )
+                                })
                         })),
                 )
             })
@@ -1748,12 +1937,29 @@ impl Render for CeloApp {
                             })),
                     )
                     .when(self.mode != AppMode::Keygen, |d| {
-                        d.child(self.render_file_section(cx))
-                            .child(self.render_credentials_section(cx))
-                            .child(self.render_options_section(cx))
+                        d.child(
+                            div()
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scrollbar()
+                                .flex()
+                                .flex_col()
+                                .gap_3()
+                                .child(self.render_file_section(cx))
+                                .child(self.render_credentials_section(cx))
+                                .child(self.render_options_section(cx)),
+                        )
                     })
                     .when(self.mode == AppMode::Keygen, |d| {
-                        d.child(self.render_keygen_section(cx))
+                        d.child(
+                            div()
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scrollbar()
+                                .flex()
+                                .flex_col()
+                                .child(self.render_keygen_section(cx)),
+                        )
                     })
                     .child(self.render_footer(cx)),
             )
@@ -1896,6 +2102,204 @@ mod tests {
             let app = view.read(cx);
             assert_eq!(app.mode, AppMode::Unobfuscate);
             assert_eq!(app.cred_mode, CredentialMode::Keyless);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn ui_mixed_and_corrupt_inspect_never_leaves_invalid_keyless_decrypt(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.update(|cx| theme::apply_celo_theme(ThemeMode::Dark, cx));
+
+        let (_handle, view) = cx
+            .update(|cx| {
+                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                    cx.new(|cx| CeloApp::new(window, cx))
+                })
+            })
+            .expect("open test window");
+
+        // 1. Default keygen output path must be an absolute path, not bare "celo.key".
+        cx.update(|cx| {
+            let keygen_val = view.read(cx).keygen_output_input.read(cx).value();
+            assert!(
+                Path::new(keygen_val.as_ref()).is_absolute(),
+                "expected absolute default keygen path, got {keygen_val}"
+            );
+        });
+
+        // 2. Progress percentage clamps to [0.0, 100.0].
+        let over = RunProgress {
+            active: true,
+            current_file: "x".into(),
+            file_index: 2,
+            total_files: 1,
+            overall_bytes: 250,
+            overall_total: 100,
+        };
+        assert_eq!(over.percent(), 100.0);
+
+        // 3. Starting from Obfuscate (Keyless), inspecting a corrupt .celo (key_mode: None)
+        // must switch to Decrypt and reset cred_mode away from Keyless so submit stays disabled.
+        view.update(cx, |app, cx| {
+            app.set_mode(AppMode::Obfuscate, cx);
+            assert_eq!(app.cred_mode, CredentialMode::Keyless);
+
+            let corrupt = PathBuf::from("/tmp/corrupt.celo");
+            app.files.push(FileEntry::new_pending(corrupt.clone()));
+            app.apply_inspect_results(
+                vec![FileInspectResult {
+                    path: corrupt.to_string_lossy().into_owned(),
+                    kind: FileKind::Encrypted,
+                    key_mode: None,
+                    size: 64,
+                    error: Some("corrupt header".into()),
+                }],
+                cx,
+            );
+        });
+        cx.update(|cx| {
+            let app = view.read(cx);
+            assert_eq!(app.mode, AppMode::Decrypt);
+            assert_ne!(app.cred_mode, CredentialMode::Keyless);
+            assert!(!app.can_submit(cx));
+        });
+
+        // 4. Mixed [keyless.celob, phrase.celob] must select Phrase rather than Keyless.
+        view.update(cx, |app, cx| {
+            app.files.clear();
+            let p1 = PathBuf::from("/tmp/one.celob");
+            let p2 = PathBuf::from("/tmp/two.celob");
+            app.files.push(FileEntry::new_pending(p1.clone()));
+            app.files.push(FileEntry::new_pending(p2.clone()));
+            app.apply_inspect_results(
+                vec![
+                    FileInspectResult {
+                        path: p1.to_string_lossy().into_owned(),
+                        kind: FileKind::Obfuscated,
+                        key_mode: Some(KeyMode::Keyless),
+                        size: 512,
+                        error: None,
+                    },
+                    FileInspectResult {
+                        path: p2.to_string_lossy().into_owned(),
+                        kind: FileKind::Obfuscated,
+                        key_mode: Some(KeyMode::Phrase),
+                        size: 512,
+                        error: None,
+                    },
+                ],
+                cx,
+            );
+        });
+        cx.update(|cx| {
+            let app = view.read(cx);
+            assert_eq!(app.mode, AppMode::Unobfuscate);
+            assert_eq!(app.cred_mode, CredentialMode::Phrase);
+            assert!(!app.can_submit(cx));
+        });
+
+        // 5. Failed backend version probe disables celo_bin and surfaces Error status.
+        view.update(cx, |app, cx| {
+            app.celo_bin = Some(PathBuf::from("/usr/bin/fake-celo"));
+            app.apply_version_probe_result(Err("unknown command: worker".into()), cx);
+        });
+        cx.update(|cx| {
+            let app = view.read(cx);
+            assert!(app.celo_bin.is_none());
+            assert!(matches!(app.status, Some(StatusBanner::Error { .. })));
+            assert!(!app.can_submit(cx));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn ui_done_prunes_completed_files_and_formats_capped_errors(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.update(|cx| theme::apply_celo_theme(ThemeMode::Dark, cx));
+
+        let (_handle, view) = cx
+            .update(|cx| {
+                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                    cx.new(|cx| CeloApp::new(window, cx))
+                })
+            })
+            .expect("open test window");
+
+        view.update(cx, |app, cx| {
+            app.files
+                .push(FileEntry::new_pending(PathBuf::from("/tmp/ok.txt")));
+            app.files
+                .push(FileEntry::new_pending(PathBuf::from("/tmp/fail.txt")));
+
+            let mut file_errors = Vec::new();
+            app.handle_worker_event(
+                WorkerEvent::FileDone {
+                    input: "/tmp/ok.txt".into(),
+                    output: "/tmp/ok.txt.celo".into(),
+                    error: String::new(),
+                },
+                AppMode::Encrypt,
+                &mut file_errors,
+                cx,
+            );
+            app.handle_worker_event(
+                WorkerEvent::FileDone {
+                    input: String::new(),
+                    output: String::new(),
+                    error: "/tmp/dir: path is a directory".into(),
+                },
+                AppMode::Encrypt,
+                &mut file_errors,
+                cx,
+            );
+            for i in 0..5 {
+                app.handle_worker_event(
+                    WorkerEvent::FileDone {
+                        input: format!("/tmp/fail_{i}.txt"),
+                        output: String::new(),
+                        error: "destination exists".into(),
+                    },
+                    AppMode::Encrypt,
+                    &mut file_errors,
+                    cx,
+                );
+            }
+            app.handle_worker_event(
+                WorkerEvent::Done {
+                    succeeded: vec!["/tmp/ok.txt.celo".into()],
+                    failed: 6,
+                    canceled: false,
+                    message: String::new(),
+                    targets: vec![],
+                },
+                AppMode::Encrypt,
+                &mut file_errors,
+                cx,
+            );
+        });
+
+        cx.update(|cx| {
+            let app = view.read(cx);
+            // "/tmp/ok.txt" succeeded so it must be pruned, leaving only "/tmp/fail.txt".
+            assert_eq!(app.files.len(), 1);
+            assert_eq!(app.files[0].path, PathBuf::from("/tmp/fail.txt"));
+
+            match app.status.as_ref().expect("status banner") {
+                StatusBanner::Error { title, details } => {
+                    assert!(
+                        title.contains("1 succeeded"),
+                        "partial failure title should note succeeded count: {title}"
+                    );
+                    assert!(
+                        !details.starts_with(": "),
+                        "empty input should not have leading colon: {details}"
+                    );
+                    assert!(
+                        details.contains("…and 2 more error(s)"),
+                        "errors should be capped to 4 lines: {details}"
+                    );
+                }
+                other => panic!("expected Error banner, got {other:?}"),
+            }
         });
     }
 }

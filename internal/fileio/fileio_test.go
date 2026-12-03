@@ -199,3 +199,31 @@ func TestGlobFilesAndResolveInputs(t *testing.T) {
 		t.Fatalf("ResolveInputs errs = %v (len=%d), want 2 errors (missing + dir)", errs2, len(errs2))
 	}
 }
+
+func TestCommaSeparatedExcludePatterns(t *testing.T) {
+	dir := t.TempDir()
+	keep := filepath.Join(dir, "keep.txt")
+	skipTmp := filepath.Join(dir, "scratch.tmp")
+	skipLog := filepath.Join(dir, "debug.log")
+	for _, p := range []string{keep, skipTmp, skipLog} {
+		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	resolved, errs := ResolveInputs([]string{filepath.Join(dir, "*")}, "*.tmp, *.log")
+	if len(errs) != 0 {
+		t.Fatalf("ResolveInputs unexpected errs: %v", errs)
+	}
+	if len(resolved) != 1 || resolved[0] != keep {
+		t.Fatalf("ResolveInputs comma exclude = %v, want [%s]", resolved, keep)
+	}
+
+	globbed, err := GlobFiles([]string{filepath.Join(dir, "*")}, "*.tmp, *.log")
+	if err != nil {
+		t.Fatalf("GlobFiles unexpected err: %v", err)
+	}
+	if len(globbed) != 1 || globbed[0] != keep {
+		t.Fatalf("GlobFiles comma exclude = %v, want [%s]", globbed, keep)
+	}
+}

@@ -25,6 +25,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
 STAGE_DIR="$(mktemp -d)"
 trap 'rm -rf "$STAGE_DIR"' EXIT
+chmod 0755 "$STAGE_DIR"
 
 mkdir -p \
   "$STAGE_DIR/DEBIAN" \
@@ -57,7 +58,8 @@ Architecture: ${ARCH}
 Installed-Size: ${INSTALLED_SIZE}
 Maintainer: Ruben Rivera
 Homepage: https://github.com/rrivera/celo
-Depends: celo, libxcb1, libxkbcommon0, libxkbcommon-x11-0, libfontconfig1, libvulkan1
+Depends: celo (>= ${VERSION}), libxcb1, libxkbcommon0, libxkbcommon-x11-0, libfontconfig1, libvulkan1
+Recommends: xdg-desktop-portal
 Description: Desktop GUI for Celo file encryption and sparse obfuscation
  Cross-platform GPUI desktop interface for Celo (.celo and .celob),
  providing drag-and-drop encryption, decryption, obfuscation, keyfile
@@ -77,6 +79,9 @@ fi
 EOF
   chmod 0755 "$STAGE_DIR/DEBIAN/$hook"
 done
+
+chmod 0755 "$STAGE_DIR/DEBIAN"
+find "$STAGE_DIR/usr" -type d -exec chmod 0755 {} +
 
 mkdir -p "$OUT_DIR"
 DEB_PATH="$OUT_DIR/celo-ui_${VERSION}_${ARCH}.deb"

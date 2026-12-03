@@ -1,15 +1,18 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
-	"context"
 	"encoding/json"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/rrivera/celo"
 )
 
 // runWorkerHelper executes runWorker synchronously with a single JSON request
@@ -254,44 +257,276 @@ func TestWorkerObfuscateUnobfuscateKeyless(t *testing.T) {
 }
 
 // TestWorkerCancelMidStream verifies that sending {"action":"cancel"} on stdin
-// aborts an in-flight multi-megabyte encryption cleanly.
+// aborts an in-flight multi-file encryption cleanly with exitInterrupted,
+// emits Canceled=true, and removes any temporary files.
 func TestWorkerCancelMidStream(t *testing.T) {
 	dir := t.TempDir()
-	src := filepath.Join(dir, "large.bin")
-	// 16 MiB ensures encryption takes long enough to cancel cleanly.
-	if err := os.WriteFile(src, bytes.Repeat([]byte("Z"), 16<<20), 0o600); err != nil {
-		t.Fatal(err)
+	src1 := filepath.Join(dir, "large1.bin")
+	src2 := filepath.Join(dir, "large2.bin")
+	payload := bytes.Repeat([]byte("Z"), 32<<20)
+	for _, p := range []string{src1, src2} {
+		if err := os.WriteFile(p, payload, 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
 
-	pr, pw := io.Pipe()
-	reqBytes, _ := json.Marshal(workerRequest{
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+
+	reqBytes, err := json.Marshal(workerRequest{
 		Action:     "encrypt",
-		Files:      []string{src},
+		Files:      []string{src1, src2},
 		Credential: workerCredential{Mode: "phrase", Phrase: "cancel-pw"},
 	})
-	reqBytes = append(reqBytes, '\n')
-
-	var stdout, stderr bytes.Buffer
-	codeCh := make(chan int, 1)
-	go func() {
-		codeCh <- runWorker(context.Background(), nil, nil, pr, &stdout, &stderr)
-	}()
-
-	if _, err := pw.Write(reqBytes); err != nil {
+	if err != nil {
 		t.Fatal(err)
 	}
-	// Give worker a moment to start streaming, then send cancel.
-	time.Sleep(20 * time.Millisecond)
-	_, _ = pw.Write([]byte(`{"action":"cancel"}` + "\n"))
-	_ = pw.Close()
+	reqBytes = append(reqBytes, '\n')
+
+	var stderr bytes.Buffer
+	codeCh := make(chan int, 1)
+	go func() {
+		defer outW.Close()
+		codeCh <- runWorker(t.Context(), nil, nil, inR, outW, &stderr)
+	}()
+
+	var (
+		events   []workerEvent
+		eventsMu sync.Mutex
+		started  = make(chan struct{})
+		once     sync.Once
+		readDone = make(chan struct{})
+	)
+	go func() {
+		defer close(readDone)
+		sc := bufio.NewScanner(outR)
+		for sc.Scan() {
+			var ev workerEvent
+			if json.Unmarshal(sc.Bytes(), &ev) == nil {
+				eventsMu.Lock()
+				events = append(events, ev)
+				eventsMu.Unlock()
+				if ev.Type == "start" {
+					once.Do(func() { close(started) })
+				}
+			}
+		}
+	}()
+
+	if _, err := inW.Write(reqBytes); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for worker start event")
+	}
+
+	_, _ = inW.Write([]byte(`{"action":"cancel"}` + "\n"))
+	_ = inW.Close()
 
 	select {
 	case code := <-codeCh:
-		if code != exitInterrupted && code != 0 {
-			t.Fatalf("unexpected exit code after cancel: %d (stdout=%s)", code, stdout.String())
+		<-readDone
+		if code != exitInterrupted {
+			t.Fatalf("cancel exit code = %d, want %d (events=%+v)", code, exitInterrupted, events)
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("worker did not exit after cancel")
+	}
+
+	eventsMu.Lock()
+	defer eventsMu.Unlock()
+	if len(events) == 0 || events[len(events)-1].Type != "done" || !events[len(events)-1].Canceled {
+		t.Fatalf("expected terminal done event with Canceled=true, got %+v", events)
+	}
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".celo-tmp-") {
+			t.Fatalf("leftover temporary file after cancel: %s", e.Name())
+		}
+	}
+}
+
+// TestWorkerObfuscateAutoCredentialHonorsPhraseAndKeyfile prevents a silent
+// downgrade to keyless mode when Credential.Mode is omitted or "auto" while a
+// passphrase or keyfile path is provided, and rejects conflicting credentials.
+func TestWorkerObfuscateAutoCredentialHonorsPhraseAndKeyfile(t *testing.T) {
+	dir := t.TempDir()
+	keyPath := filepath.Join(dir, "auto.key")
+	if code, _ := runWorkerHelper(t, workerRequest{
+		Action:  "keygen",
+		Options: workerOptions{OutputPath: keyPath},
+	}, nil); code != 0 {
+		t.Fatal("keygen failed")
+	}
+
+	phraseFile := filepath.Join(dir, "secret_phrase.bin")
+	keyFile := filepath.Join(dir, "secret_key.bin")
+	orig := bytes.Repeat([]byte("S"), 8192)
+	for _, p := range []string{phraseFile, keyFile} {
+		if err := os.WriteFile(p, orig, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Empty mode + Phrase must NOT downgrade to keyless.
+	if code, events := runWorkerHelper(t, workerRequest{
+		Action:     "obfuscate",
+		Files:      []string{phraseFile},
+		Credential: workerCredential{Phrase: "auto-phrase"},
+	}, nil); code != 0 {
+		t.Fatalf("obfuscate auto phrase failed: code=%d events=%+v", code, events)
+	}
+	ftr1, err := celo.PeekObfuscateFooter(phraseFile + ".celob")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ftr1.KeyMode != celo.KeyModePhrase {
+		t.Fatalf("obfuscate with Phrase produced KeyMode=%s, want phrase", ftr1.KeyMode)
+	}
+
+	// Explicit "auto" mode + KeyPath must use keyfile mode.
+	if code, events := runWorkerHelper(t, workerRequest{
+		Action:     "obfuscate",
+		Files:      []string{keyFile},
+		Credential: workerCredential{Mode: "auto", KeyPath: keyPath},
+	}, nil); code != 0 {
+		t.Fatalf("obfuscate auto keyfile failed: code=%d events=%+v", code, events)
+	}
+	ftr2, err := celo.PeekObfuscateFooter(keyFile + ".celob")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ftr2.KeyMode != celo.KeyModeKeyFile {
+		t.Fatalf("obfuscate with KeyPath produced KeyMode=%s, want keyfile", ftr2.KeyMode)
+	}
+
+	// Conflicting Phrase + KeyPath must fail rather than silently choosing one.
+	conflictFile := filepath.Join(dir, "conflict.bin")
+	if err := os.WriteFile(conflictFile, orig, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code, _ := runWorkerHelper(t, workerRequest{
+		Action:     "encrypt",
+		Files:      []string{conflictFile},
+		Credential: workerCredential{Phrase: "pw", KeyPath: keyPath},
+	}, nil); code == 0 {
+		t.Fatal("expected conflicting Phrase + KeyPath to fail")
+	}
+}
+
+type failAfterFirstWrite struct {
+	mu    sync.Mutex
+	calls int
+}
+
+func (w *failAfterFirstWrite) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.calls++
+	if w.calls > 1 {
+		return 0, io.ErrClosedPipe
+	}
+	return len(p), nil
+}
+
+// TestWorkerBrokenStdoutCancelsBatchCleanly verifies that a broken stdout pipe
+// cancels the batch context so in-place obfuscation finishes sealing the active
+// file without corruption and skips remaining files in the batch.
+func TestWorkerBrokenStdoutCancelsBatchCleanly(t *testing.T) {
+	dir := t.TempDir()
+	f1 := filepath.Join(dir, "first.bin")
+	f2 := filepath.Join(dir, "second.bin")
+	orig := bytes.Repeat([]byte("B"), 256<<10)
+	for _, p := range []string{f1, f2} {
+		if err := os.WriteFile(p, orig, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	reqBytes, err := json.Marshal(workerRequest{
+		Action: "obfuscate",
+		Files:  []string{f1, f2},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqBytes = append(reqBytes, '\n')
+
+	brokenOut := &failAfterFirstWrite{}
+	var stderr bytes.Buffer
+	code := runWorker(t.Context(), nil, nil, bytes.NewReader(reqBytes), brokenOut, &stderr)
+	if code != exitInterrupted {
+		t.Fatalf("broken stdout obfuscate code = %d, want %d", code, exitInterrupted)
+	}
+
+	// f1 was in progress when progress wrote to broken stdout: it must have
+	// finished sealing cleanly so unobfuscating restores exact original bytes.
+	if _, err := os.Stat(f1 + ".celob"); err != nil {
+		t.Fatalf("expected first file to seal cleanly: %v", err)
+	}
+	if _, err := celo.UnobfuscateFile(t.Context(), f1+".celob", celo.Keyless(), celo.ObfuscateOptions{}); err != nil {
+		t.Fatalf("unobfuscate first file after broken pipe failed: %v", err)
+	}
+	restored, err := os.ReadFile(f1)
+	if err != nil || !bytes.Equal(restored, orig) {
+		t.Fatalf("first file corrupted on broken stdout (err=%v)", err)
+	}
+
+	// f2 must NOT have been touched because reqCtx canceled after f1.
+	if _, err := os.Stat(f2); err != nil {
+		t.Fatalf("second file should remain untouched after broken stdout: %v", err)
+	}
+	if _, err := os.Stat(f2 + ".celob"); !os.IsNotExist(err) {
+		t.Fatalf("second file should not have been obfuscated")
+	}
+}
+
+// TestWorkerKeygenReturnsAbsolutePathAndSparseProgressScales verifies that
+// keygen resolves relative output paths to absolute paths and that sparse
+// obfuscation scales OverallBytes to match OverallTotal.
+func TestWorkerKeygenReturnsAbsolutePathAndSparseProgressScales(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+
+	code, events := runWorkerHelper(t, workerRequest{
+		Action:  "keygen",
+		Options: workerOptions{OutputPath: "rel.key"},
+	}, nil)
+	if code != 0 || len(events) != 1 || len(events[0].Succeeded) != 1 {
+		t.Fatalf("keygen failed: code=%d events=%+v", code, events)
+	}
+	if !filepath.IsAbs(events[0].Succeeded[0]) {
+		t.Fatalf("keygen Succeeded[0] = %q, want absolute path", events[0].Succeeded[0])
+	}
+
+	// 8 MiB file exceeds head+tail (2 MiB), so sparse transformed bytes < 8 MiB.
+	big := filepath.Join(dir, "sparse.bin")
+	const fullSize = 8 << 20
+	if err := os.WriteFile(big, make([]byte, fullSize), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, events = runWorkerHelper(t, workerRequest{
+		Action: "obfuscate",
+		Files:  []string{big},
+	}, nil)
+	if code != 0 {
+		t.Fatalf("sparse obfuscate failed: %d", code)
+	}
+	var lastProgress workerEvent
+	for _, ev := range events {
+		if ev.Type == "progress" {
+			lastProgress = ev
+		}
+	}
+	if lastProgress.OverallTotal != fullSize || lastProgress.OverallBytes != fullSize {
+		t.Fatalf("final sparse progress = %d / %d, want %d / %d", lastProgress.OverallBytes, lastProgress.OverallTotal, fullSize, fullSize)
 	}
 }
 

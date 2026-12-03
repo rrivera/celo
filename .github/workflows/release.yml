@@ -46,8 +46,9 @@ jobs:
           go-version-file: go.mod
 
       - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
+          toolchain: stable
           targets: x86_64-pc-windows-msvc,aarch64-pc-windows-msvc
 
       - name: Build Windows binaries (${{ matrix.arch }})
@@ -62,8 +63,9 @@ jobs:
           go build -trimpath -ldflags="-s -w -X main.version=$version" -o "$binDir\celo.exe" ./cmd/celo
           go build -trimpath -ldflags="-s -w -H=windowsgui -X main.version=$version" -o "$binDir\celo-menu.exe" ./cmd/celo-menu
 
+          $env:CELO_RELEASE_VERSION = $version
           $rustTarget = if ("${{ matrix.arch }}" -eq "arm64") { "aarch64-pc-windows-msvc" } else { "x86_64-pc-windows-msvc" }
-          cargo build --release --target $rustTarget --manifest-path ui/Cargo.toml
+          cargo build --release --locked --target $rustTarget --manifest-path ui/Cargo.toml
           Copy-Item "ui\target\$rustTarget\release\celo-ui.exe" "$binDir\celo-ui.exe"
 
       - name: Build Inno Setup installer (${{ matrix.arch }})
@@ -124,22 +126,31 @@ jobs:
             libwayland-dev libfontconfig1-dev libvulkan-dev pkg-config
 
       - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
 
       - name: Build and package celo-ui
         run: |
+          sha256_file() {
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "$1" > "$1.sha256"
+            else
+              shasum -a 256 "$1" > "$1.sha256"
+            fi
+          }
           VERSION="${GITHUB_REF_NAME#v}"
-          cargo build --release --manifest-path ui/Cargo.toml
+          CELO_RELEASE_VERSION="${VERSION}" cargo build --release --locked --manifest-path ui/Cargo.toml
           mkdir -p dist/ui
           cp ui/target/release/celo-ui dist/ui/celo-ui
           cp LICENSE README.md dist/ui/
           ARCHIVE="celo-ui_${VERSION}_${{ matrix.goos }}_${{ matrix.goarch }}.tar.gz"
           tar -C dist/ui -czf "dist/${ARCHIVE}" celo-ui LICENSE README.md
-          (cd dist && sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256")
+          (cd dist && sha256_file "${ARCHIVE}")
           if [ "${{ runner.os }}" = "Linux" ]; then
             ./packaging/linux/build-ui-deb.sh "${VERSION}" "${{ matrix.goarch }}" ui/target/release/celo-ui dist
             DEB="celo-ui_${VERSION}_${{ matrix.goarch }}.deb"
-            (cd dist && sha256sum "${DEB}" > "${DEB}.sha256")
+            (cd dist && sha256_file "${DEB}")
           fi
         shell: bash
 

@@ -80,8 +80,8 @@ Source: "LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "README.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\Celo"; Filename: "{app}\celo-ui.exe"; IconFilename: "{app}\celo.ico"
-Name: "{autodesktop}\Celo"; Filename: "{app}\celo-ui.exe"; IconFilename: "{app}\celo.ico"; Tasks: desktopicon
+Name: "{autoprograms}\Celo"; Filename: "{app}\celo-ui.exe"; WorkingDir: "{userdocs}"; IconFilename: "{app}\celo.ico"
+Name: "{autodesktop}\Celo"; Filename: "{app}\celo-ui.exe"; WorkingDir: "{userdocs}"; IconFilename: "{app}\celo.ico"; Tasks: desktopicon
 
 [Registry]
 ; Belt-and-suspenders cleanup for the Explorer context menu on uninstall,
