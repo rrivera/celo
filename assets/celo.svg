@@ -1,29 +1,33 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
   <defs>
-    <linearGradient id="bg5" x1="0" y1="0" x2="1" y2="1">
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0%" stop-color="#172033"/>
       <stop offset="100%" stop-color="#0B1120"/>
     </linearGradient>
-    <linearGradient id="gold5" x1="0.1" y1="0.1" x2="0.9" y2="0.9">
-      <stop offset="0%" stop-color="#FDE047"/>
-      <stop offset="50%" stop-color="#F59E0B"/>
-      <stop offset="100%" stop-color="#D97706"/>
+    <linearGradient id="goldBright" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FEF08A"/>
+      <stop offset="100%" stop-color="#F59E0B"/>
+    </linearGradient>
+    <linearGradient id="goldMid" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#F59E0B"/>
+      <stop offset="100%" stop-color="#B45309"/>
     </linearGradient>
   </defs>
 
-  <!-- Rounded app tile -->
-  <rect x="8" y="8" width="240" height="240" rx="54" fill="url(#bg5)" stroke="#334155" stroke-opacity="0.45" stroke-width="2"/>
+  <!-- App tile -->
+  <rect x="8" y="8" width="240" height="240" rx="54" fill="url(#bg)" stroke="#334155" stroke-opacity="0.45" stroke-width="2"/>
 
-  <!-- Subtle inner vault ring -->
-  <circle cx="128" cy="128" r="55" fill="#0B1120" stroke="#334155" stroke-opacity="0.55" stroke-width="2"/>
+  <!-- Enlarged Stealth Origami C: bold angular facets -->
+  <!-- Top wing (brightest facet catching light) -->
+  <polygon points="128,30 212,74 174,100 128,76 74,106 40,86" fill="url(#goldBright)"/>
 
-  <!-- Bold geometric C arc -->
-  <!-- Center (128,128), r=74, stroke=32; gap from -32deg to +32deg on right -->
-  <path d="M 190.76 167.21 A 74 74 0 1 1 190.76 88.79"
-        fill="none" stroke="url(#gold5)" stroke-width="32" stroke-linecap="round"/>
+  <!-- Left spine facet (mid tone) -->
+  <polygon points="40,86 74,106 74,150 40,170" fill="url(#goldMid)"/>
 
-  <!-- Minimalist centered keyhole -->
-  <circle cx="128" cy="119" r="13.5" fill="url(#gold5)"/>
-  <path d="M 121.5 127 L 117.5 152 A 3 3 0 0 0 120.5 155.5 H 135.5 A 3 3 0 0 0 138.5 152 L 134.5 127 Z"
-        fill="url(#gold5)"/>
+  <!-- Bottom wing (shaded / folded under) -->
+  <polygon points="40,170 74,150 128,180 174,156 212,182 128,226" fill="#D97706"/>
+
+  <!-- Inner stealth shadow facet tucking behind the C -->
+  <polygon points="128,76 174,100 154,128 174,156 128,180 86,150 86,106"
+           fill="#1E293B" stroke="#F59E0B" stroke-opacity="0.32" stroke-width="2"/>
 </svg>
